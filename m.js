@@ -1,0 +1,255 @@
+'use strict';
+const $ = s => document.querySelector(s);
+function h(tag, at, ...kids) {
+  const e = document.createElement(tag);
+  for (const [k, v] of Object.entries(at || {})) { if (v == null || v === false) continue;
+    if (k === 'class') e.className = v; else if (k === 'onclick') e.addEventListener('click', ev => { if (e._busy) return; const r = v(ev); if (r && r.then) { e._busy = true; r.catch(fail).finally(() => { e._busy = false; }); } });
+    else if (k.startsWith('on')) e.addEventListener(k.slice(2), v); else if (['value', 'checked', 'disabled', 'hidden'].includes(k)) e[k] = v; else e.setAttribute(k, v === true ? '' : v); }
+  for (const c of kids.flat(Infinity)) if (c != null && c !== false) e.append(c.nodeType ? c : document.createTextNode(String(c)));
+  return e;
+}
+const pad = n => String(n).padStart(2, '0');
+const ymd = d => `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
+const kor = s => { const m = /^(\d{4})-(\d\d)-(\d\d)/.exec(s || ''); return m ? `${m[1]}. ${+m[2]}. ${+m[3]}.` : ''; };
+const when = s => { const d = new Date(s); return isNaN(d) ? '' : `${d.getMonth() + 1}월 ${d.getDate()}일 ${pad(d.getHours())}:${pad(d.getMinutes())}`; };
+let toastT; const toast = (m, bad) => { const t = $('#toast'); t.textContent = m; t.className = bad ? 'bad' : ''; t.hidden = false; clearTimeout(toastT); toastT = setTimeout(() => { t.hidden = true; }, bad ? 5000 : 2800); };
+const fail = e => { console.error(e); toast(e.message || String(e), true); };
+// 물어보는 창. 단추: [글, 값, 모양]
+const ask = (title, body, btns = [['확인', true, 'pri']]) => new Promise(ok => { const d = $('#dlg'), end = v => { d.hidden = true; d.replaceChildren(); A.dlg = null; ok(v); }; A.dlg = () => end(null);
+  d.replaceChildren(h('div', { class: 'box', role: 'dialog', 'aria-modal': 'true' }, h('h2', {}, title), h('div', { class: 'txt' }, body), h('div', { class: 'btns' }, btns.map(([t, v, c]) => h('button', { class: 'btn ' + (c || ''), onclick: () => end(v) }, t))))); d.hidden = false; });
+const busy = async (t, f) => { const c = $('#cover'); c.className = 'busy'; c.replaceChildren(h('div', { class: 'spin' }), h('p', {}, t)); c.hidden = false; try { await new Promise(r => setTimeout(r, 30)); return await f(); } finally { if (c.className === 'busy') { c.hidden = true; c.replaceChildren(); } } };
+
+const A = { link: null, led: null, items: [], tab: 'led', q: '', stage: '', back: null, dlg: null, incoming: null, urls: [] };
+const KIND = { map: '위치도', fix: '시정완료' };
+const isIOS = /iPhone|iPad|iPod/.test(navigator.userAgent) || (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1);
+const standalone = () => !!N || navigator.standalone === true || matchMedia('(display-mode: standalone)').matches;
+function page(back, ...kids) { A.urls.splice(0).forEach(u => URL.revokeObjectURL(u)); A.back = back; $('#app').replaceChildren(...kids.flat().filter(Boolean)); scrollTo(0, 0); }
+const bar = (title, back, right) => h('header', {}, back ? h('button', { class: 'back', 'aria-label': '뒤로', onclick: back }, '‹') : null, h('h1', {}, title), right || null);
+const picURL = u8 => { const u = URL.createObjectURL(new Blob([u8], { type: 'image/jpeg' })); A.urls.push(u); return u; };
+
+// ───────── 비밀번호 ─────────
+function pinPad(title, sub, done, extra) {
+  let v = ''; const dots = h('div', { class: 'dots', 'aria-label': '비밀번호 6자리' }), msg = h('p', { class: 'msg', role: 'alert' }), draw = () => dots.replaceChildren(...[0, 1, 2, 3, 4, 5].map(i => h('i', { class: i < v.length ? 'on' : '' }))); draw();
+  let on = false; const key = async k => { if (on) return; if (k === '<') v = v.slice(0, -1); else if (v.length < 6) v += k; msg.textContent = ''; draw();
+    if (v.length === 6) { on = true; const p = v; dots.classList.add('wait'); await new Promise(r => setTimeout(r, 30)); try { await done(p); } catch (e) { msg.textContent = e.message; } finally { v = ''; on = false; dots.classList.remove('wait'); draw(); } } };
+  return h('div', { class: 'pin' }, h('div', { class: 'logo' }), h('h1', {}, title), h('p', { class: 'sub' }, sub), dots, msg,
+    h('div', { class: 'keys' }, ['1', '2', '3', '4', '5', '6', '7', '8', '9', extra ? '*' : '', '0', '<'].map(k => k === '' ? h('span') : k === '*' ? h('button', { class: 'ex', onclick: extra[1] }, extra[0]) : h('button', { 'data-k': k, 'aria-label': k === '<' ? '지우기' : k, onclick: () => { key(k); } }, k === '<' ? '⌫' : k))));
+}
+const weakPin = p => /^(\d)\1{5}$/.test(p) || '01234567890'.includes(p) || '09876543210'.includes(p);
+function newPin(title, save) {
+  const first = m => page(null, pinPad(title, m || '앱을 열 때 쓸 숫자 6자리를 정해 주세요', async p => { if (weakPin(p)) throw new Error('같은 숫자나 이어지는 숫자는 쓸 수 없습니다');
+    page(null, pinPad('한 번 더 눌러 주세요', '같은 숫자 6자리를 눌러 주세요', async q => { if (q !== p) return first('두 번호가 달랐습니다. 처음부터 다시 정해 주세요'); await save(p); })); }));
+  first();
+}
+async function showLock() {
+  const c = $('#cover'); if (!c.hidden && c.className === 'lock') return;
+  const bio = await V.bioOn(), opened = async () => { c.hidden = true; c.className = ''; c.replaceChildren(); await afterUnlock(); };
+  const byBio = async () => { if (await V.unlockBio()) await opened(); };
+  c.className = 'lock'; c.replaceChildren(pinPad('위반건축물 현장', '비밀번호 6자리를 눌러 주세요', async p => { await V.unlock(p); await opened(); }, bio ? ['지문·얼굴', byBio] : null)); c.hidden = false;
+  if (bio) byBio().catch(fail);
+}
+async function afterUnlock() {
+  if (!A.link) { A.link = await V.getJ('link'); A.led = await V.getJ('ledger'); await loadItems(); if (!A.link) return welcome(); main(); }
+  if (A.incoming) { const u = A.incoming; A.incoming = null; await takeLedger(u); }
+}
+async function loadItems() { A.items = []; for (const k of await V.list('item:')) { const it = await V.getJ(k); if (it) A.items.push(it); } A.items.sort((a, b) => b.at - a.at); }
+
+// ───────── 처음 한 번: 연동 ─────────
+function welcome() {
+  if (isIOS && !standalone()) return page(null, h('div', { class: 'hello' }, h('div', { class: 'logo' }), h('h1', {}, '홈 화면에 추가해 주세요'), h('p', {}, '아이폰은 홈 화면에 추가한 앱에서만 쓸 수 있습니다.'),
+    h('ol', {}, h('li', {}, '사파리 아래쪽(또는 위쪽)의 ', h('b', {}, '공유'), ' 단추를 누릅니다'), h('li', {}, h('b', {}, '홈 화면에 추가'), '를 누릅니다'), h('li', {}, '홈 화면에 생긴 ', h('b', {}, '위반건축물'), ' 아이콘을 누릅니다'))));
+  page(null, h('div', { class: 'hello' }, h('div', { class: 'logo' }), h('h1', {}, '컴퓨터와 연동하기'), h('p', {}, '처음 한 번만 하면 됩니다.'),
+    h('ol', {}, h('li', {}, '컴퓨터의 위반건축물 통합관리에서 ', h('b', {}, '휴대폰'), ' 메뉴를 엽니다'), h('li', {}, h('b', {}, '새 휴대폰 연동'), '을 눌러 QR을 띄웁니다'), h('li', {}, '아래 단추를 눌러 그 QR을 찍습니다')),
+    h('button', { class: 'btn pri big', id: 'scan', onclick: () => scanQR(false) }, 'QR 찍기')));
+}
+const parseQR = t => { const m = /^VBXP1\.([0-9a-f]{12})\.([A-Za-z0-9_-]{43})$/.exec(String(t || '').trim()); return m && { dev: m[1], key: m[2] }; };
+async function camera(video, big) {
+  if (N && !(await new Promise(ok => { const id = 'c' + hex(rnd(6)); V.wait[id] = ok; N.camera(id); }))) throw new Error('카메라를 쓸 수 없습니다. 휴대폰 설정에서 이 앱의 카메라 사용을 허용해 주세요');
+  if (!navigator.mediaDevices) throw new Error('이 화면에서는 카메라를 쓸 수 없습니다');
+  let st; try { st = await navigator.mediaDevices.getUserMedia({ audio: false, video: { facingMode: { ideal: 'environment' }, width: { ideal: big ? 2560 : 1280 }, height: { ideal: big ? 1440 : 720 } } }); }
+  catch (e) { throw new Error(e.name === 'NotAllowedError' ? '카메라 사용을 허용해 주세요' : '카메라를 열 수 없습니다. 다른 앱이 쓰고 있으면 닫아 주세요'); }
+  video.srcObject = st; video.setAttribute('playsinline', ''); video.muted = true; await video.play(); return () => st.getTracks().forEach(t => t.stop());
+}
+async function scanQR(again) {
+  const video = h('video', { playsinline: true, muted: true }); let stop = () => {}, run = true, seen = false; const quit = () => { run = false; stop(); again ? settings() : welcome(); }; A.stopCam = () => { run = false; stop(); };
+  page(quit, h('div', { class: 'cam' }, video, h('div', { class: 'frame' }), h('p', { class: 'hint' }, '컴퓨터 화면의 QR을 네모 안에 맞춰 주세요'), h('button', { class: 'close', 'aria-label': '닫기', onclick: quit }, '×')));
+  try { stop = await camera(video); } catch (e) { fail(e); return quit(); }
+  if (!run) return stop();
+  const cv = document.createElement('canvas'), g = cv.getContext('2d', { willReadFrequently: true });
+  while (run) { await new Promise(r => setTimeout(r, 120)); const w = video.videoWidth, hh = video.videoHeight; if (!w) continue; const k = Math.min(1, 800 / Math.max(w, hh)); cv.width = w * k; cv.height = hh * k; g.drawImage(video, 0, 0, cv.width, cv.height);
+    const im = g.getImageData(0, 0, cv.width, cv.height), r = jsQR(im.data, im.width, im.height, { inversionAttempts: 'dontInvert' }); if (!r || !r.data) continue;
+    const L = parseQR(r.data); if (!L) { if (!seen) { seen = true; toast('연동 QR이 아닙니다. 컴퓨터의 휴대폰 메뉴에 뜬 QR을 찍어 주세요', true); setTimeout(() => { seen = false; }, 4000); } continue; }
+    run = false; stop(); return linkWith(L, again); }
+}
+async function linkWith(L, again) {
+  const link = { ...L, phone: hex(rnd(8)), at: Date.now() };
+  if (again) { await V.putJ('link', link); await V.del('ledger'); A.link = link; A.led = null; toast('다시 연동했습니다. 대장을 새로 받아 주세요'); return main('led'); }
+  newPin('비밀번호 정하기', async pin => { await V.create(pin); await V.putJ('link', link); A.link = link; A.led = null; A.items = []; if (navigator.storage && navigator.storage.persist) navigator.storage.persist().catch(() => {});
+    if (V.bioReady() && await ask('지문·얼굴로 열기', '다음부터 비밀번호 대신 휴대폰의 지문·얼굴(또는 화면 잠금)로 열 수 있습니다.', [['나중에', false], ['켜기', true, 'pri']])) try { await V.enableBio(pin); } catch (e) { fail(e); }
+    main('led'); await ask('연동했습니다', '이제 컴퓨터에서 [대장 보내기]로 만든 파일을 카톡이나 메일로 받아 이 앱에서 열어 주세요.'); });
+}
+
+// ───────── 큰 화면 셋: 대장 · 보낼 것 · 설정 ─────────
+function main(tab) { if (tab) A.tab = tab; ({ led: ledger, out: outbox, set: settings })[A.tab](); }
+const unsent = () => A.items.filter(i => i.state === 'new' && i.pics.length);
+const tabs = () => h('nav', {}, [['led', '대장'], ['out', '보낼 것'], ['set', '설정']].map(([k, t]) => h('button', { class: A.tab === k ? 'on' : '', 'data-tab': k, onclick: () => main(k) }, t, k === 'out' && unsent().length ? h('i', {}, unsent().length) : null)));
+function pickFile(accept, multiple) { return new Promise(ok => { const i = h('input', { type: 'file', accept, multiple, hidden: true, onchange: () => { ok([...i.files]); i.remove(); } }); document.body.append(i); i.click(); }); }
+async function pickLedger() { const f = (await pickFile(null))[0]; if (f) await takeLedger(new Uint8Array(await f.arrayBuffer())); }
+async function takeLedger(u) {
+  try {
+    const d = JSON.parse(td.decode(await VF.open(A.link, 'ledger', u))); if (d.v !== 1 || !Array.isArray(d.cases)) throw new Error('대장 파일의 내용이 올바르지 않습니다');
+    if (A.led && A.led.at > d.at && !(await ask('더 오래된 대장입니다', `지금 대장은 ${when(A.led.at)}, 고른 파일은 ${when(d.at)}에 만든 것입니다. 바꿀까요?`, [['그대로 두기', false], ['바꾸기', true, 'pri']]))) return;
+    await V.putJ('ledger', d); A.led = d; const got = new Set(d.got || []); for (const it of A.items) if (it.state !== 'got' && got.has(it.id)) { it.state = 'got'; await V.putJ('item:' + it.id, it); }
+    main('led'); toast(`대장을 받았습니다 (${d.cases.length.toLocaleString()}건)`);
+  } catch (e) { fail(e); }
+}
+const nz = s => String(s || '').replace(/\s+/g, '').toLowerCase();
+function ledger() {
+  A.tab = 'led'; const L = A.led, list = h('div', { class: 'list' }), more = h('button', { class: 'btn wide', hidden: true }, '더 보기'); let lim = 60;
+  const stages = L ? [...new Set(L.cases.map(c => c.stage))] : [];
+  const draw = () => { const q = nz(A.q), rows = L.cases.filter(c => (!A.stage || c.stage === A.stage) && (!q || nz(c.addr + c.dong + c.owner + c.no + c.type).includes(q)));
+    list.replaceChildren(...(rows.length ? rows.slice(0, lim).map(c => h('button', { class: 'row', 'data-id': c.id, onclick: () => detail(c.id) }, h('b', {}, c.addr || '(주소 없음)'), h('span', {}, [c.owner, c.type, c.area ? `${c.area}㎡` : ''].filter(Boolean).join(' · ')), h('em', { class: 'st' }, c.stage))) : [h('p', { class: 'empty' }, '찾는 건이 없습니다')])); more.hidden = rows.length <= lim; cnt.textContent = `${rows.length.toLocaleString()}건`; };
+  const cnt = h('span'); more.addEventListener('click', () => { lim += 100; draw(); });
+  page(null, bar('위반 대장', null, h('button', { class: 'btn sm', id: 'newLed', onclick: pickLedger }, '대장 새로 받기')),
+    L ? [h('p', { class: 'asof' }, `${when(L.at)} 기준 · `, cnt), h('input', { class: 'search', type: 'search', placeholder: '지번·건축주로 찾기', value: A.q, oninput: e => { A.q = e.target.value; lim = 60; draw(); } }),
+      h('div', { class: 'chips' }, ['', ...stages].map(s => h('button', { class: A.stage === s ? 'on' : '', onclick: () => { A.stage = s; ledger(); } }, s || '전체'))), list, more]
+      : h('div', { class: 'empty' }, h('h2', {}, '아직 받은 대장이 없습니다'), h('p', {}, '컴퓨터의 휴대폰 메뉴에서 [대장 보내기]를 눌러 파일을 만들고, 카톡이나 메일로 이 휴대폰에 보내 주세요.'), h('p', {}, N ? '받은 파일을 누르면 이 앱으로 열립니다. 안 열리면 아래 단추로 고르세요.' : '받은 파일을 “파일” 앱에 저장한 뒤 아래 단추로 고르세요.'), h('button', { class: 'btn pri big', onclick: pickLedger }, '대장 파일 고르기')), tabs());
+  if (L) draw();
+}
+function detail(id) {
+  const c = A.led.cases.find(x => x.id === id); if (!c) return ledger();
+  const r = (k, v) => v ? [h('dt', {}, k), h('dd', {}, v)] : null, mine = A.items.filter(i => i.case === id);
+  page(ledger, bar(c.addr || '(주소 없음)', ledger), h('div', { class: 'acts' }, h('button', { class: 'btn pri', id: 'goMap', onclick: () => startItem(c, 'map') }, '위반도면 그리기'), h('button', { class: 'btn ok', id: 'goFix', onclick: () => startItem(c, 'fix') }, '시정완료 사진')),
+    h('section', {}, h('dl', {}, r('관리번호', c.no), r('건축주', c.owner), r('처리단계', c.stage), r('기한', kor(c.due)), r('위반유형', c.type), r('구조·용도', [c.str, c.use].filter(Boolean).join(' · ')), r('면적', c.area ? c.area + '㎡' : ''), r('접수일', kor(c.recv)), r('내용', c.desc))),
+    (c.units || []).length ? h('section', {}, h('h2', {}, '동(층)별 개요'), c.units.map(u => h('p', {}, u))) : null,
+    (c.hist || []).length ? h('section', {}, h('h2', {}, '처분 이력'), [...c.hist].sort((a, b) => String(b[0]).localeCompare(a[0])).map(x => h('p', {}, `${kor(x[0])} ${x[1]}${x[2] ? ` (기한 ${kor(x[2])})` : ''}`))) : null,
+    mine.length ? h('section', {}, h('h2', {}, '이 휴대폰에서 찍은 것'), mine.map(itemRow)) : null);
+}
+
+// ───────── 찍기 ─────────
+async function startItem(c, kind) {
+  let it = A.items.find(i => i.case === c.id && i.kind === kind && i.state === 'new');
+  if (!it) it = { id: hex(rnd(8)), case: c.id, addr: c.addr, kind, date: ymd(new Date()), at: Date.now(), note: '', state: 'new', pics: [] };
+  it.pics.length ? itemPage(it) : shoot(it);
+}
+const saveItem = async it => { await V.putJ('item:' + it.id, it); if (!A.items.includes(it)) A.items.unshift(it); };
+async function addPhoto(it, src, w, hh) {
+  if (it.pics.length >= 10) throw new Error('한 건에 사진은 10장까지 넣을 수 있습니다');
+  const o = await shrink(src, w, hh), p = { id: hex(rnd(6)), shapes: [], note: '', o: o.length }; await V.put(`pic:${it.id}:${p.id}`, o); it.pics.push(p); await saveItem(it); return p;
+}
+async function shoot(it) {
+  const back = () => { A.stopCam(); it.pics.length ? itemPage(it) : A.led && A.led.cases.some(c => c.id === it.case) ? detail(it.case) : main('out'); };
+  const video = h('video', { playsinline: true, muted: true }); let stop = () => {}, live = true; A.stopCam = () => { live = false; stop(); };
+  const done = async p => { A.stopCam(); it.kind === 'map' ? editor(it, p) : itemPage(it); };
+  const album = async () => { const f = (await pickFile('image/*'))[0]; if (!f) return; await busy('사진을 불러오는 중', async () => { const url = URL.createObjectURL(f), im = new Image(); try { await new Promise((ok, no) => { im.onload = ok; im.onerror = () => no(new Error('열 수 없는 사진입니다. jpg나 png 사진을 골라 주세요')); im.src = url; }); await done(await addPhoto(it, im, im.naturalWidth, im.naturalHeight)); } finally { URL.revokeObjectURL(url); } }); };
+  page(back, h('div', { class: 'cam' }, video, h('p', { class: 'hint' }, `${KIND[it.kind]} · ${it.addr}`), h('button', { class: 'close', 'aria-label': '닫기', onclick: back }, '×'),
+    h('div', { class: 'shot' }, h('button', { class: 'alb', id: 'album', onclick: album }, '사진첩'), h('button', { class: 'shutter', id: 'shutter', 'aria-label': '찍기', onclick: async () => { if (!video.videoWidth) return; const cv = document.createElement('canvas'); cv.width = video.videoWidth; cv.height = video.videoHeight; cv.getContext('2d').drawImage(video, 0, 0); await done(await addPhoto(it, cv, cv.width, cv.height)); } }), h('span', { class: 'alb' }))));
+  try { stop = await camera(video, true); if (!live) stop(); } catch (e) { toast(e.message + ' (사진첩에서 고를 수 있습니다)', true); }
+}
+function itemPage(it) {
+  const ro = it.state !== 'new', back = () => A.led && A.led.cases.some(c => c.id === it.case) && A.tab === 'led' ? detail(it.case) : main('out');
+  const grid = h('div', { class: 'grid' }); page(back, bar(`${KIND[it.kind]} 사진`, back), h('p', { class: 'asof' }, `${it.addr} · ${kor(it.date)} 촬영`), grid,
+    it.kind === 'fix' ? h('label', { class: 'f' }, '시정 내용', h('textarea', { id: 'fixNote', rows: 3, disabled: ro, placeholder: '예) 무단 증축 부분 철거', onchange: e => { it.note = e.target.value.slice(0, 1000); saveItem(it).catch(fail); } }, it.note)) : null,
+    ro ? h('p', { class: 'asof' }, '이미 보낸 것이라 고칠 수 없습니다. 고치려면 새로 찍어 주세요.') : h('div', { class: 'acts' }, h('button', { class: 'btn', id: 'addPic', onclick: () => shoot(it) }, '사진 더 찍기'), h('button', { class: 'btn pri', id: 'itemDone', onclick: async () => { document.activeElement && document.activeElement.blur(); main('out'); } }, '다 했습니다')));
+  it.pics.forEach(async (p, i) => { const im = h('img', { alt: `사진 ${i + 1}` }), a = areaLines(p.shapes);
+    grid.append(h('figure', {}, im, h('figcaption', {}, a || (it.kind === 'map' ? '도면 없음' : `사진 ${i + 1}`)), ro ? null : h('div', { class: 'btns' }, it.kind === 'map' ? h('button', { class: 'btn sm', onclick: () => editor(it, p) }, '도면 고치기') : null,
+      h('button', { class: 'btn sm bad', onclick: async () => { if (!(await ask('사진을 지울까요?', '지운 사진은 되돌릴 수 없습니다.', [['취소', false], ['지우기', true, 'bad']]))) return; it.pics = it.pics.filter(x => x !== p); await saveItem(it); await V.del(`pic:${it.id}:${p.id}`); it.pics.length ? itemPage(it) : (await dropItem(it), main('out')); } }, '지우기'))));
+    try { const o = await V.get(`pic:${it.id}:${p.id}`); if (o) im.src = picURL(p.shapes.length ? await drawnJpeg(o, p.shapes) : o); } catch (e) { fail(e); } });
+}
+const dropItem = async it => { for (const p of it.pics) await V.del(`pic:${it.id}:${p.id}`); await V.del('item:' + it.id); A.items = A.items.filter(x => x !== it); };
+
+// ───────── 도면 그리기 ─────────
+async function editor(it, pic) {
+  const shapes = structuredClone(pic.shapes); let sel = shapes.length - 1, dirty = false;
+  const im = await loadImg(await V.get(`pic:${it.id}:${pic.id}`)), W = im.naturalWidth, H = im.naturalHeight, cv = h('canvas', { id: 'board' }), g = cv.getContext('2d'), form = h('div', { class: 'form' }), wrap = h('div', { class: 'board' }, cv);
+  let k = 1, drag = null; const dpr = Math.min(3, devicePixelRatio || 1);
+  const fit = () => { const bw = wrap.clientWidth, bh = Math.max(220, innerHeight * .52); k = Math.min(bw / W, bh / H); cv.style.width = W * k + 'px'; cv.style.height = H * k + 'px'; cv.width = Math.round(W * k * dpr); cv.height = Math.round(H * k * dpr); draw(); };
+  const draw = () => { g.setTransform(k * dpr, 0, 0, k * dpr, 0, 0); g.drawImage(im, 0, 0); paintShapes(g, shapes, W, H, sel);
+    const s = shapes[sel]; if (s) for (const q of s.p) { g.beginPath(); g.arc(q.x, q.y, 9 / k, 0, 7); g.fillStyle = '#fff'; g.fill(); g.lineWidth = 3 / k; g.strokeStyle = '#1f6feb'; g.stroke(); }
+    if (drag && drag.i >= 0) { const q = s.p[drag.i], R = 52 / k, z = 2.2, left = q.x * k > cv.clientWidth / 2, cx = left ? R + 8 / k : W - R - 8 / k, cy = R + 8 / k; g.save(); g.beginPath(); g.arc(cx, cy, R, 0, 7); g.clip(); g.fillStyle = '#fff'; g.fillRect(cx - R, cy - R, 2 * R, 2 * R); g.translate(cx - q.x * z, cy - q.y * z); g.scale(z, z); g.drawImage(im, 0, 0); g.restore(); g.beginPath(); g.arc(cx, cy, R, 0, 7); g.lineWidth = 3 / k; g.strokeStyle = '#1f6feb'; g.stroke(); g.beginPath(); g.moveTo(cx - 9 / k, cy); g.lineTo(cx + 9 / k, cy); g.moveTo(cx, cy - 9 / k); g.lineTo(cx, cy + 9 / k); g.lineWidth = 2 / k; g.strokeStyle = '#e11d2e'; g.stroke(); } };
+  const at = e => { const r = cv.getBoundingClientRect(); return { x: (e.clientX - r.left) / k, y: (e.clientY - r.top) / k }; }, clampPt = q => ({ x: Math.min(W, Math.max(0, q.x)), y: Math.min(H, Math.max(0, q.y)) });
+  const inside = (p, q) => { let c = false; for (let i = 0, j = p.length - 1; i < p.length; j = i++) if ((p[i].y > q.y) !== (p[j].y > q.y) && q.x < (p[j].x - p[i].x) * (q.y - p[i].y) / (p[j].y - p[i].y) + p[i].x) c = !c; return c; };
+  const segD = (a, b, q) => { const l = (b.x - a.x) ** 2 + (b.y - a.y) ** 2, t = l ? Math.max(0, Math.min(1, ((q.x - a.x) * (b.x - a.x) + (q.y - a.y) * (b.y - a.y)) / l)) : 0; return Math.hypot(a.x + t * (b.x - a.x) - q.x, a.y + t * (b.y - a.y) - q.y); };
+  cv.addEventListener('pointerdown', e => { e.preventDefault(); const q = at(e); let best = -1, bd = 30 / k; const s = shapes[sel]; if (s) s.p.forEach((p, i) => { const d = Math.hypot(p.x - q.x, p.y - q.y); if (d < bd) { bd = d; best = i; } });
+    if (best < 0) { let hit = -1; for (let i = shapes.length - 1; i >= 0 && hit < 0; i--) { const x = shapes[i]; if (x.t === 'line' ? segD(x.p[0], x.p[1], q) < 24 / k : inside(x.p, q)) hit = i; } if (hit < 0) return; if (hit !== sel) { sel = hit; panel(); } }
+    drag = { i: best, q, p: structuredClone(shapes[sel].p) }; cv.setPointerCapture(e.pointerId); draw(); });
+  cv.addEventListener('pointermove', e => { if (!drag) return; const q = at(e), s = shapes[sel], dx = q.x - drag.q.x, dy = q.y - drag.q.y; dirty = true;
+    if (drag.i >= 0) s.p[drag.i] = clampPt({ x: drag.p[drag.i].x + dx, y: drag.p[drag.i].y + dy });
+    else { const xs = drag.p.map(p => p.x), ys = drag.p.map(p => p.y), mx = Math.max(-Math.min(...xs), Math.min(W - Math.max(...xs), dx)), my = Math.max(-Math.min(...ys), Math.min(H - Math.max(...ys), dy)); s.p = drag.p.map(p => ({ x: p.x + mx, y: p.y + my })); } draw(); });
+  const up = () => { if (drag) { drag = null; draw(); } }; cv.addEventListener('pointerup', up); cv.addEventListener('pointercancel', up);
+  const inp = (label, val, set) => h('label', { class: 'f' }, label, h('input', { type: 'text', inputmode: 'decimal', autocomplete: 'off', maxlength: 10, value: val, placeholder: 'm', oninput: e => { set(e.target.value); dirty = true; draw(); sum(); } }));
+  const total = h('p', { class: 'total' }), sum = () => { const s = shapes[sel], bad = s && shapeProblem(s); total.className = 'total' + (bad ? ' bad' : ''); total.textContent = bad || areaLines(shapes) || (shapes.length ? '치수를 적으면 면적을 계산합니다' : '위의 단추로 도형을 넣고, 파란 점을 끌어 위반 부분에 맞춰 주세요'); };
+  const panel = () => { const s = shapes[sel]; form.replaceChildren(); if (s) { const D = SHAPES[s.t].dims;
+      form.append(h('div', { class: 'fh' }, h('b', {}, `${drawNo(sel)} ${SHAPES[s.t].name}`), s.t === 'poly' ? [h('button', { class: 'btn sm', onclick: () => { if (s.p.length >= 12) return toast('점은 12개까지입니다', true); let m = 0, d = -1; s.p.forEach((a, i) => { const b = s.p[(i + 1) % s.p.length], l = Math.hypot(a.x - b.x, a.y - b.y); if (l > d) { d = l; m = i; } }); const a = s.p[m], b = s.p[(m + 1) % s.p.length]; s.p.splice(m + 1, 0, { x: (a.x + b.x) / 2, y: (a.y + b.y) / 2 }); s.v.splice(m, 1, '', ''); dirty = true; panel(); } }, '점 넣기'), h('button', { class: 'btn sm', onclick: () => { if (s.p.length <= 4) return toast('점은 4개 이상이어야 합니다', true); s.p.pop(); s.v.pop(); s.v[s.v.length - 1] = ''; dirty = true; panel(); } }, '점 빼기')] : null, h('button', { class: 'btn sm bad', id: 'delShape', onclick: () => { shapes.splice(sel, 1); sel = shapes.length - 1; dirty = true; panel(); } }, '도형 지우기')),
+        h('div', { class: 'dims' }, (D || s.p.map((_, i) => `변 ${i + 1}`)).map((t, i) => inp(`${t} (m)`, s.v[i], v => { s.v[i] = v; })), s.t === 'poly' ? inp('면적 (㎡)', s.area, v => { s.area = v; }) : null)); }
+    sum(); draw(); };
+  const save = async () => { const bad = shapes.map(shapeProblem).find(Boolean); if (bad) return toast(bad, true); if (shapes.some(s => s.t !== 'line' && !shapeArea(s)) && !(await ask('치수가 빠진 도형이 있습니다', '치수가 없는 도형은 면적 계산에서 빠집니다. 이대로 저장할까요?', [['더 적기', false], ['저장', true, 'pri']]))) return;
+    pic.shapes = shapes; pic.note = note.value.trim().slice(0, 500); await saveItem(it); itemPage(it); };
+  const back = async () => { if (dirty && !(await ask('저장하지 않고 나갈까요?', '그린 도형과 치수가 사라집니다. 사진은 남아 있습니다.', [['계속 그리기', false], ['나가기', true, 'bad']]))) return; itemPage(it); };
+  const note = h('input', { type: 'text', maxlength: 500, value: pic.note, placeholder: '예) 도로 쪽에서 촬영', oninput: () => { dirty = true; } });
+  page(back, bar('위반도면 그리기', back, h('button', { class: 'btn sm pri', id: 'saveDraw', onclick: save }, '저장')), wrap,
+    h('div', { class: 'tools' }, Object.entries(SHAPES).map(([t, s]) => h('button', { 'data-t': t, onclick: () => { if (shapes.length >= 20) return toast('도형은 20개까지 그릴 수 있습니다', true); shapes.push(newShape(t, W, H)); sel = shapes.length - 1; dirty = true; panel(); } }, '+ ' + s.name))), total, form, h('label', { class: 'f' }, '사진 설명(선택)', note));
+  A.fit = fit; fit(); panel();
+}
+addEventListener('resize', () => { if (A.fit && $('#board')) A.fit(); });
+
+// ───────── 보내기 ─────────
+const STATE = { new: '보낼 것', sent: '보냄', got: '컴퓨터 도착' };
+const itemRow = it => h('button', { class: 'row', 'data-item': it.id, onclick: () => it.pics.length || it.state !== 'new' ? itemPage(it) : shoot(it) }, h('b', {}, it.addr), h('span', {}, `${KIND[it.kind]} · 사진 ${it.pics.length}장 · ${kor(it.date)}`), h('em', { class: 'st ' + it.state }, STATE[it.state]));
+const FILE_MAX = 15 << 20; // 메일에 붙일 수 있게 파일 하나를 15MB 안쪽으로
+async function pack(list) {
+  const metas = [], blobs = [], used = []; let size = 0;
+  for (const it of list) { const pics = [], bl = []; let n = 0; for (const p of it.pics) { const o = await V.get(`pic:${it.id}:${p.id}`); if (!o) throw new Error('저장된 사진을 찾을 수 없습니다: ' + it.addr); const d = p.shapes.length ? await drawnJpeg(o, p.shapes) : new Uint8Array(); pics.push({ o: o.length, d: d.length, area: areaLines(p.shapes), note: p.note || '' }); bl.push(o, d); n += o.length + d.length; }
+    if (used.length && (size + n > FILE_MAX || used.length >= 60)) break; size += n; used.push(it); blobs.push(...bl); metas.push({ id: it.id, case: it.case, addr: it.addr, kind: it.kind, date: it.date, note: it.note || '', pics }); }
+  const meta = te.encode(JSON.stringify({ v: 1, phone: A.link.phone, items: metas })), len = new Uint8Array(4); new DataView(len.buffer).setUint32(0, meta.length);
+  return { used, file: await VF.seal(A.link, 'photo', cat(len, meta, ...blobs)) };
+}
+async function send(list) {
+  if (!list.length) return;
+  const { used, file } = await busy('보낼 파일을 만드는 중', () => pack(list)), d = new Date(), name = `위반현장_${String(d.getFullYear()).slice(2)}${pad(d.getMonth() + 1)}${pad(d.getDate())}_${pad(d.getHours())}${pad(d.getMinutes())}${pad(d.getSeconds())}.vbxp`;
+  const rest = list.length - used.length;
+  if (!(await ask('보낼 파일이 준비됐습니다', [h('p', {}, `${used.length}건, ${(file.length / 1048576).toFixed(1)}MB. 카톡(나와의 채팅)이나 메일로 보내고, 컴퓨터에서 내려받아 주세요.`), h('p', {}, '연동한 컴퓨터만 열 수 있는 파일입니다.'), rest ? h('p', {}, `파일이 커서 ${rest}건은 다음에 이어서 보냅니다.`) : null], [['취소', false], ['보내기', true, 'pri']]))) return;
+  if (!(await handOver(name, file))) return;
+  for (const it of used) { it.state = 'sent'; it.sentAt = Date.now(); await saveItem(it); }
+  main('out'); toast(rest ? `보냈습니다. ${rest}건이 더 남았습니다` : '보냈습니다');
+}
+async function handOver(name, u) {
+  if (N) { if (!N.share(name, b64(u))) throw new Error('보낼 파일을 만들지 못했습니다(남은 공간을 확인해 주세요)'); return true; }
+  const f = new File([u], name, { type: 'application/octet-stream' });
+  if (navigator.canShare && navigator.canShare({ files: [f] })) { try { await navigator.share({ files: [f] }); return true; } catch (e) { if (e.name === 'AbortError') return false; } }
+  const url = URL.createObjectURL(f), a = h('a', { href: url, download: name }); document.body.append(a); a.click(); a.remove(); setTimeout(() => URL.revokeObjectURL(url), 60000); return true;
+}
+function outbox() {
+  A.tab = 'out'; const nw = unsent(), old = A.items.filter(i => i.state !== 'new'), empty = A.items.filter(i => i.state === 'new' && !i.pics.length);
+  page(() => main('led'), bar('보낼 것'), nw.length ? [h('div', { class: 'list' }, nw.map(itemRow)), h('div', { class: 'acts' }, h('button', { class: 'btn pri big', id: 'send', onclick: () => send([...nw].reverse()) }, `컴퓨터로 보내기 (${nw.length}건)`))] : h('p', { class: 'empty' }, '보낼 것이 없습니다. 대장에서 건을 골라 사진을 찍어 주세요.'),
+    empty.length ? h('div', { class: 'list' }, empty.map(itemRow)) : null,
+    old.length ? [h('h2', { class: 'sec' }, '보낸 것'), h('div', { class: 'list' }, old.map(it => h('div', { class: 'pair' }, itemRow(it), it.state === 'sent' ? h('button', { class: 'btn sm', onclick: () => send([it]) }, '다시') : null))),
+      h('div', { class: 'acts' }, h('button', { class: 'btn', id: 'clean', onclick: async () => { const g = old.filter(i => i.state === 'got'), s = old.length - g.length; if (!g.length) return ask('지울 것이 없습니다', '컴퓨터에 도착한 것이 확인된 사진만 지울 수 있습니다. 컴퓨터에서 대장을 새로 받으면 도착 여부가 표시됩니다.'); if (!(await ask('도착한 사진 지우기', `컴퓨터에 도착한 ${g.length}건을 이 휴대폰에서 지웁니다.${s ? ` 아직 확인되지 않은 ${s}건은 남겨 둡니다.` : ''}`, [['취소', false], ['지우기', true, 'bad']]))) return; for (const it of g) await dropItem(it); outbox(); } }, '컴퓨터에 도착한 것 지우기'))] : null, tabs());
+}
+
+// ───────── 설정 ─────────
+async function settings() {
+  A.tab = 'set'; const bio = V.bioReady(), on = bio && await V.bioOn();
+  const askPin = (t, f) => page(settings, bar(t, settings), pinPad(t, '지금 쓰는 비밀번호를 눌러 주세요', f));
+  page(() => main('led'), bar('설정'), h('section', { class: 'menu' },
+    h('button', { id: 'chPin', onclick: () => askPin('비밀번호 바꾸기', async old => { const raw = await V.raw(old); raw.fill(0); newPin('새 비밀번호', async p => { await V.changePin(old, p); settings(); toast('비밀번호를 바꿨습니다'); }); }) }, '비밀번호 바꾸기'),
+    bio ? h('button', { onclick: async () => { if (on) { await DB.del('bio'); settings(); toast('껐습니다'); } else askPin('지문·얼굴로 열기', async p => { await V.enableBio(p); settings(); toast('켰습니다'); }); } }, '지문·얼굴로 열기', h('em', {}, on ? '켜짐' : '꺼짐')) : null,
+    h('button', { onclick: async () => { if (await ask('다시 연동할까요?', '컴퓨터를 바꿨거나 연동이 끊겼을 때만 합니다. 찍어 둔 사진은 남고, 대장은 새로 받아야 합니다.', [['취소', false], ['QR 찍기', true, 'pri']])) scanQR(true); } }, '컴퓨터와 다시 연동하기'),
+    h('button', { class: 'bad', id: 'wipe', onclick: async () => { const n = A.items.filter(i => i.state !== 'got' && i.pics.length).length; if (await ask('모두 지울까요?', `대장과 사진, 연동 정보를 이 휴대폰에서 모두 지웁니다.${n ? ` 컴퓨터 도착이 확인되지 않은 ${n}건도 사라집니다.` : ''} 되돌릴 수 없습니다.`, [['취소', false], ['모두 지우기', true, 'bad']])) { await V.wipe(); A.link = A.led = null; A.items = []; A.tab = 'led'; welcome(); } } }, '이 휴대폰의 자료 모두 지우기')),
+    h('p', { class: 'asof' }, '자료는 암호화되어 이 휴대폰에만 있습니다. 휴대폰을 잃어버리면 컴퓨터의 휴대폰 메뉴에서 연동을 끊어 주세요.'), tabs());
+}
+
+// ───────── 잠그기 · 시작 ─────────
+let hidAt = 0; const LOCK_MS = 3 * 60e3;
+document.addEventListener('visibilitychange', () => { if (document.hidden) { hidAt = Date.now(); if (A.stopCam && $('.cam')) A.stopCam(); } else if (V.mk && hidAt && Date.now() - hidAt > LOCK_MS) { V.lock(); showLock().catch(fail); } else if ($('.cam') && A.back) A.back(); });
+// 안드로이드 앱이 부르는 것: 뒤로 단추, 권한·잠금해제 결과, 카톡 등에서 이 앱으로 연 파일
+window.VBX = { back() { if ($('#cover').className === 'lock' && !$('#cover').hidden) return false; if (A.dlg) { A.dlg(); return true; } if (A.back) { A.back(); return true; } return false; },
+  done(id, ok) { const f = V.wait[id]; delete V.wait[id]; if (f) f(!!ok); },
+  async incoming() { const s = N && N.takeIncoming(); if (!s) return; const u = unb64(s); if (V.mk && A.link) await takeLedger(u); else A.incoming = u; } };
+(async () => {
+  try {
+    if (!N && 'serviceWorker' in navigator && location.protocol === 'https:') navigator.serviceWorker.register('sw.js').catch(() => {});
+    if (await V.exists()) await showLock(); else { welcome(); if (N && N.takeIncoming()) toast('먼저 컴퓨터와 연동한 뒤 대장 파일을 열어 주세요', true); }
+    if (N) await window.VBX.incoming();
+  } catch (e) { page(null, h('div', { class: 'hello' }, h('h1', {}, '앱을 열 수 없습니다'), h('p', {}, e.message))); }
+})();
