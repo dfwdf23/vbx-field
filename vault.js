@@ -21,14 +21,15 @@ const DB = { db: null,
 // 휴대폰에는 정보가 들어 있지 않은 열쇠(dk·vault)만 남는다. 아직 파일로 저장하거나 보내지 않은 사진과 연동 정보만은 잃지 않게 암호화한 채로 남겨 두고, 저장하면 지운다. 대장은 남겨 두지 않는다.
 // 안드로이드 설치 앱(N)은 예전 그대로 앱 안의 저장 공간을 쓴다.
 const WEB = !N, MEM = new Map();
-const BX = { rev: 0, saved: 0,
+// need: 대장이나 연동 정보가 바뀌어 파일로 저장해야 한다. 사진만 바뀐 것은 저장을 재촉하지 않는다(보내기 전까지 암호화해 남겨 두고, 보내면 지운다)
+const BX = { rev: 0, saved: 0, need: false,
   get: k => WEB ? Promise.resolve(MEM.get(k)) : DB.get(k),
-  async set(k, v, keep) { if (!WEB) return DB.set(k, v); MEM.set(k, v); BX.rev++; if (keep && k !== 'b:ledger') await DB.set(k, v); else await DB.del(k); },
+  async set(k, v, keep) { if (!WEB) return DB.set(k, v); MEM.set(k, v); BX.rev++; if (/^b:l/.test(k)) BX.need = true; if (keep && k !== 'b:ledger') await DB.set(k, v); else await DB.del(k); },
   async del(k) { if (WEB) { MEM.delete(k); BX.rev++; } await DB.del(k); },
   keys: async () => WEB ? [...MEM.keys()] : DB.keys(),
   dirty: () => WEB && BX.rev !== BX.saved,
   // 지난번에 저장하지 못한 것을 기억으로 옮긴다. 예전 판이 남긴 대장도 여기서 거두고 지운다
-  async take() { for (const k of (await DB.keys()).filter(k => String(k).startsWith('b:'))) { if (!MEM.has(k)) { MEM.set(k, await DB.get(k)); BX.rev++; } if (k === 'b:ledger') await DB.del(k); } },
+  async take() { for (const k of (await DB.keys()).filter(k => String(k).startsWith('b:'))) { if (!MEM.has(k)) { MEM.set(k, await DB.get(k)); BX.rev++; if (/^b:l/.test(k)) BX.need = true; } if (k === 'b:ledger') await DB.del(k); } },
   // 파일로 저장한 뒤 지운다. 저장이 끝났는지 확인할 수 없는 내려받기(sure=false)였으면 보내지 않은 사진만은 남겨 둔다(보내면 지워진다)
   async clear(sure) { for (const k of (await DB.keys()).filter(k => String(k).startsWith('b:'))) if (sure || !/^b:(item|pic):/.test(k)) await DB.del(k); } };
 
@@ -76,7 +77,7 @@ const V = { mk: null, // 잠기면 null
     const n = new DataView(p.buffer, p.byteOffset).getUint32(0), head = JSON.parse(td.decode(p.subarray(4, 4 + n))); let i = 4 + n; const had = MEM.size;
     for (const [k, l] of head) { const v = p.slice(i, i += l); if (!/^b:(link|ledger|item:|pic:)/.test(k)) continue; if (!MEM.has(k)) MEM.set(k, v); }
     if (had) BX.rev++; else BX.saved = BX.rev; }, // 파일에 있는 것 그대로이므로 다시 저장할 것이 없다
-  async wipe() { V.mk = null; MEM.clear(); BX.saved = BX.rev; await DB.wipe(); if (N) N.wipe(); } };
+  async wipe() { V.mk = null; MEM.clear(); BX.saved = BX.rev; BX.need = false; await DB.wipe(); if (N) N.wipe(); } };
 
 // ───────── 컴퓨터와 주고받는 암호 파일(.vbxp) — phone.go 와 같은 규칙 ─────────
 const VF = { MAGIC: 'VBXP1\n',

@@ -63,23 +63,25 @@ function begin(why) {
   page(null, h('div', { class: 'hello' }, h('div', { class: 'logo' }), h('h1', {}, '저장한 정보를 불러올까요?'), h('p', {}, why || '앱을 닫을 때 대장과 사진을 이 휴대폰에서 지웠습니다. 저장해 둔 파일을 고르면 그대로 이어서 쓸 수 있습니다.'),
     n ? h('p', {}, `아직 보내지 않은 사진 ${n}건은 잃지 않게 이 휴대폰에 암호화해 남겨 두었습니다.`) : null,
     h('button', { class: 'btn pri big', id: 'loadBox', onclick: pickBox }, '저장한 파일 불러오기'), h('button', { class: 'btn big', id: 'noLoad', onclick: () => { A.skip = true; main(n ? 'out' : 'led'); } }, '불러오지 않고 시작'),
-    h('p', { class: 'asof' }, '파일 이름은 “위반현장보관_날짜.vbxs”이고 “파일” 앱에 있습니다. 파일이 없으면 컴퓨터와 다시 연동하면 됩니다.'), h('button', { class: 'btn sm', id: 'relink', onclick: () => scanQR(true) }, '컴퓨터와 다시 연동하기')));
+    h('p', { class: 'asof' }, '파일 이름은 “위반현장보관.vbxs”이고 “파일” 앱에 있습니다. 여러 개면 가장 최근 것을 고르세요. 파일이 없으면 컴퓨터와 다시 연동하면 됩니다.'), h('button', { class: 'btn sm', id: 'relink', onclick: () => scanQR(true) }, '컴퓨터와 다시 연동하기')));
 }
-async function pickBox() { const f = (await pickFile(null))[0]; if (!f) return; const u = new Uint8Array(await f.arrayBuffer()); if (V.isBox(u)) return loadBox(u); if (!A.link) throw new Error('앱에서 저장한 보관 파일(.vbxs)을 골라 주세요'); await takeLedger(u); }
-async function loadBox(u) {
-  await busy('불러오는 중', () => V.unpack(u)); A.link = await V.getJ('link'); A.led = await V.getJ('ledger'); await loadItems(); A.skip = false; if (!A.link) return begin('이 파일에는 연동 정보가 없습니다. 더 나중에 저장한 파일을 골라 주세요.');
+async function pickBox() { const f = (await pickFile(null))[0]; if (!f) return; const u = new Uint8Array(await f.arrayBuffer()); if (V.isBox(u)) return loadBox(u, f.name); if (!A.link) throw new Error('앱에서 저장한 보관 파일(.vbxs)을 골라 주세요'); await takeLedger(u); }
+async function loadBox(u, name) {
+  await busy('불러오는 중', () => V.unpack(u)); A.link = await V.getJ('link'); A.led = await V.getJ('ledger'); await loadItems(); A.skip = false; if (A.link && /\.vbxs$/i.test(name || '')) A.link.box = name.replace(/(?: ?\(\d+\))+(?=\.vbxs$)/i, ''); if (!A.link) return begin('이 파일에는 연동 정보가 없습니다. 더 나중에 저장한 파일을 골라 주세요.');
   main('led'); toast(`불러왔습니다 (대장 ${A.led ? A.led.cases.length.toLocaleString() : 0}건, 사진 ${A.items.length}건)`);
 }
+// 저장 파일이 쌓이지 않게 이름을 하나로 쓴다(불러온 파일이 있으면 그 이름). 다만 옛 파일을 불러오지 않고 다시 연동했으면, 옛 파일에만 있는 사진을 덮어쓰지 않게 날짜를 붙인다
+const BOXNAME = '위반현장보관.vbxs', boxStamp = () => { const d = new Date(); return `위반현장보관_${String(d.getFullYear()).slice(2)}${pad(d.getMonth() + 1)}${pad(d.getDate())}_${pad(d.getHours())}${pad(d.getMinutes())}${pad(d.getSeconds())}.vbxs`; };
 async function saveBox() {
-  const rev = BX.rev, d = new Date(), name = `위반현장보관_${String(d.getFullYear()).slice(2)}${pad(d.getMonth() + 1)}${pad(d.getDate())}_${pad(d.getHours())}${pad(d.getMinutes())}${pad(d.getSeconds())}.vbxs`, u = await busy('저장할 파일을 만드는 중', () => V.pack());
+  const rev = BX.rev, name = A.link.box || BOXNAME, u = await busy('저장할 파일을 만드는 중', () => V.pack());
   // 아이폰은 웹이 혼자서 파일을 저장하지 못하게 막아 두어, 사용자가 한 번 눌러야 한다. 다른 휴대폰은 묻지 않고 저장한다
-  if (isIOS && !(await ask('파일로 저장해 두세요', '앱을 닫으면 대장과 사진이 이 휴대폰에서 지워집니다. 아래 단추를 누르고 “파일에 저장”을 고르세요. 이 휴대폰에서 비밀번호를 눌러야만 열리는 파일입니다.', [['나중에', false], ['파일로 저장', true, 'pri']]))) return false;
+  if (isIOS && !(await ask('파일로 저장해 두세요', '앱을 닫으면 대장과 사진이 이 휴대폰에서 지워집니다. 아래 단추를 누르고 “파일에 저장”을 고르세요. 같은 이름의 파일이 있다고 나오면 “대치”를 누르세요. 파일이 하나로 유지됩니다.', [['나중에', false], ['파일로 저장', true, 'pri']]))) return false;
   const r = await handOver(name, u, !isIOS); if (!r) return false;
-  if (BX.rev === rev) { BX.saved = rev; await BX.clear(r === 'shared'); } return true;
+  if (BX.rev === rev) { BX.saved = rev; BX.need = false; await BX.clear(r === 'shared'); } return true;
 }
-const autoSave = async quiet => { if (!WEB || !A.link || !BX.dirty() || (quiet && isIOS)) return; if (await saveBox()) { if (['led', 'out', 'set'].includes(A.tab) && $('#keep')) $('#keep').replaceWith(keepBar()); toast('파일로 저장했습니다'); } };
-const keepBar = () => !WEB ? null : h('div', { id: 'keep', class: BX.dirty() ? 'no' : '' }, h('span', {}, !A.link ? '저장한 정보를 불러오지 않았습니다' : BX.dirty() ? '아직 파일로 저장하지 않은 것이 있습니다' : '파일로 저장했습니다. 앱을 닫으면 이 휴대폰에서 지워집니다'),
-  !A.link ? h('button', { class: 'btn sm', onclick: pickBox }, '불러오기') : BX.dirty() ? h('button', { class: 'btn sm pri', id: 'saveBox', onclick: () => autoSave() }, '파일로 저장') : null);
+const autoSave = async force => { if (!WEB || !A.link || !(force ? BX.dirty() : BX.need)) return; if (await saveBox()) { if (['led', 'out', 'set'].includes(A.tab) && $('#keep')) $('#keep').replaceWith(keepBar()); toast('파일로 저장했습니다'); } };
+const keepBar = () => { if (!WEB) return null; const n = BX.dirty() ? A.items.filter(i => i.state === 'new' && i.pics.length).length : 0; return h('div', { id: 'keep', class: !A.link || BX.need ? 'no' : '' }, h('span', {}, !A.link ? '저장한 정보를 불러오지 않았습니다' : BX.need ? '대장을 아직 파일로 저장하지 않았습니다' : n ? `대장은 파일로 저장했습니다. 보내지 않은 사진 ${n}건은 암호화해 남겨 두고, 보내면 지웁니다` : '파일로 저장했습니다. 앱을 닫으면 이 휴대폰에서 지워집니다'),
+  !A.link ? h('button', { class: 'btn sm', onclick: pickBox }, '불러오기') : BX.need || n ? h('button', { class: BX.need ? 'btn sm pri' : 'btn sm', id: 'saveBox', onclick: () => autoSave(true) }, '파일로 저장') : null); };
 
 // ───────── 처음 한 번: 연동 ─────────
 function welcome() {
@@ -109,7 +111,7 @@ async function scanQR(again) {
     run = false; stop(); return linkWith(L, again); }
 }
 async function linkWith(L, again) {
-  const link = { ...L, phone: hex(rnd(8)), at: Date.now() };
+  const link = { ...L, phone: hex(rnd(8)), at: Date.now(), ...(WEB ? { box: !again ? BOXNAME : A.link ? A.link.box || BOXNAME : boxStamp() } : {}) };
   if (again) { await V.putJ('link', link); await V.del('ledger'); A.link = link; A.led = null; toast('다시 연동했습니다. 대장을 새로 받아 주세요'); return main('led'); }
   newPin('비밀번호 정하기', async pin => { await V.create(pin); await V.putJ('link', link); A.link = link; A.led = null; A.items = []; if (navigator.storage && navigator.storage.persist) navigator.storage.persist().catch(() => {});
     if (V.bioReady() && await ask('지문·얼굴로 열기', '다음부터 비밀번호 대신 휴대폰의 지문·얼굴(또는 화면 잠금)로 열 수 있습니다.', [['나중에', false], ['켜기', true, 'pri']])) try { await V.enableBio(pin); } catch (e) { fail(e); }
@@ -121,9 +123,9 @@ function main(tab) { if (tab) A.tab = tab; ({ led: ledger, out: outbox, set: set
 const unsent = () => A.items.filter(i => i.state === 'new' && i.pics.length && i.addr);
 const tabs = () => h('nav', {}, [['led', '대장'], ['out', '보낼 것'], ['set', '설정']].map(([k, t]) => h('button', { class: A.tab === k ? 'on' : '', 'data-tab': k, onclick: () => main(k) }, t, k === 'out' && unsent().length ? h('i', {}, unsent().length) : null)));
 function pickFile(accept, multiple) { return new Promise(ok => { const i = h('input', { type: 'file', accept, multiple, hidden: true, onchange: () => { ok([...i.files]); i.remove(); } }); document.body.append(i); i.click(); }); }
-async function pickLedger() { const f = (await pickFile(null))[0]; if (f) await takeLedger(new Uint8Array(await f.arrayBuffer())); }
-async function takeLedger(u) {
-  if (V.isBox(u)) { if (!WEB) return toast('이 앱에서 열 수 있는 파일이 아닙니다', true); return loadBox(u).catch(fail); } if (!A.link) return begin('대장 파일을 열려면 연동 정보가 있어야 합니다. 저장한 파일을 먼저 불러와 주세요.');
+async function pickLedger() { const f = (await pickFile(null))[0]; if (f) await takeLedger(new Uint8Array(await f.arrayBuffer()), f.name); }
+async function takeLedger(u, name) {
+  if (V.isBox(u)) { if (!WEB) return toast('이 앱에서 열 수 있는 파일이 아닙니다', true); return loadBox(u, name).catch(fail); } if (!A.link) return begin('대장 파일을 열려면 연동 정보가 있어야 합니다. 저장한 파일을 먼저 불러와 주세요.');
   try {
     const d = JSON.parse(td.decode(await VF.open(A.link, 'ledger', u))); if (d.v !== 1 || !Array.isArray(d.cases)) throw new Error('대장 파일의 내용이 올바르지 않습니다');
     if (A.led && A.led.at > d.at && !(await ask('더 오래된 대장입니다', `지금 대장은 ${when(A.led.at)}, 고른 파일은 ${when(d.at)}에 만든 것입니다. 바꿀까요?`, [['그대로 두기', false], ['바꾸기', true, 'pri']]))) return;
@@ -287,7 +289,7 @@ async function send(list) {
   if (!(await ask('보낼 파일이 준비됐습니다', [h('p', {}, `${used.length}건, ${(file.length / 1048576).toFixed(1)}MB. 카톡(나와의 채팅)이나 메일로 보내고, 컴퓨터에서 내려받아 주세요.`), h('p', {}, '연동한 컴퓨터만 열 수 있는 파일입니다.'), rest ? h('p', {}, `파일이 커서 ${rest}건은 다음에 이어서 보냅니다.`) : null], [['취소', false], ['보내기', true, 'pri']]))) return;
   if (!(await handOver(name, file))) return;
   for (const it of used) { it.state = 'sent'; it.sentAt = Date.now(); await saveItem(it); if (WEB) for (const p of it.pics) await DB.del(`b:pic:${it.id}:${p.id}`); }
-  main('out'); toast(rest ? `보냈습니다. ${rest}건이 더 남았습니다` : '보냈습니다'); await autoSave(true);
+  main('out'); toast(rest ? `보냈습니다. ${rest}건이 더 남았습니다` : '보냈습니다');
 }
 async function handOver(name, u, down) {
   if (N) { if (!N.share(name, b64(u))) throw new Error('보낼 파일을 만들지 못했습니다(남은 공간을 확인해 주세요)'); return true; }
@@ -312,7 +314,7 @@ async function settings() {
     bio ? h('button', { onclick: async () => { if (on) { await DB.del('bio'); settings(); toast('껐습니다'); } else askPin('지문·얼굴로 열기', async p => { await V.enableBio(p); settings(); toast('켰습니다'); }); } }, '지문·얼굴로 열기', h('em', {}, on ? '켜짐' : '꺼짐')) : null,
     h('button', { onclick: async () => { if (await ask('다시 연동할까요?', '컴퓨터를 바꿨거나 연동이 끊겼을 때만 합니다. 찍어 둔 사진은 남고, 대장은 새로 받아야 합니다.', [['취소', false], ['QR 찍기', true, 'pri']])) scanQR(true); } }, '컴퓨터와 다시 연동하기'),
     h('button', { class: 'bad', id: 'wipe', onclick: async () => { const n = A.items.filter(i => i.state !== 'got' && i.pics.length).length; if (await ask('모두 지울까요?', `대장과 사진, 연동 정보를 이 휴대폰에서 모두 지웁니다.${n ? ` 컴퓨터 도착이 확인되지 않은 ${n}건도 사라집니다.` : ''}${WEB ? ' 저장해 둔 보관 파일도 다시는 열 수 없습니다.' : ''} 되돌릴 수 없습니다.`, [['취소', false], ['모두 지우기', true, 'bad']])) { await V.wipe(); A.link = A.led = null; A.items = []; A.tab = 'led'; A.skip = false; welcome(); } } }, '이 휴대폰의 자료 모두 지우기')),
-    h('p', { class: 'asof' }, (WEB ? '대장과 사진은 앱을 닫으면 이 휴대폰에서 지워지고, 저장한 파일에만 암호화되어 남습니다. 오래된 보관 파일은 “파일” 앱에서 지우세요. ' : '자료는 암호화되어 이 휴대폰에만 있습니다. ') + '휴대폰을 잃어버리면 컴퓨터의 휴대폰 메뉴에서 연동을 끊어 주세요.'), tabs());
+    h('p', { class: 'asof' }, (WEB ? '대장과 사진은 앱을 닫으면 이 휴대폰에서 지워지고, 저장한 파일에만 암호화되어 남습니다. 보내지 않은 사진은 보낼 때까지 암호화해 남겨 둡니다. 날짜가 붙은 예전 보관 파일은 “파일” 앱에서 지우세요. ' : '자료는 암호화되어 이 휴대폰에만 있습니다. ') + '휴대폰을 잃어버리면 컴퓨터의 휴대폰 메뉴에서 연동을 끊어 주세요.'), tabs());
 }
 
 // ───────── 잠그기 · 시작 ─────────
