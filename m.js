@@ -160,9 +160,31 @@ function detail(id) {
 // ───────── 찍기 ─────────
 async function startItem(c, kind) {
   let it = A.items.find(i => i.case === c.id && i.kind === kind && i.state === 'new');
-  if (!it) it = { id: hex(rnd(8)), case: c.id, addr: c.addr, kind, date: ymd(new Date()), at: Date.now(), note: '', state: 'new', pics: [] };
+  if (!it) { it = { id: hex(rnd(8)), case: c.id, addr: c.addr, kind, date: ymd(new Date()), at: Date.now(), note: '', state: 'new', pics: [] }; if (kind === 'fix') { const g = fixGroups(c.tbl); it.fix = g.length === 1 ? g[0].map(i => ({ i, u: c.tbl[i].u })) : []; } } // 고를 것이 하나뿐이면 미리 체크
   it.pics.length ? itemPage(it) : shoot(it);
 }
+// 시정완료: 대장의 동(층)별 위반면적 표에서 시정한 줄을 고른다. 이미 시정한 줄과 적법한 기존 부분은 고르지 않는다. 면적 칸이 합쳐진 줄은 함께 고른다
+const fixGroups = t => { const g = []; (t || []).forEach((r, i) => { if (r.g && g.length) g[g.length - 1].push(i); else g.push([i]); }); return g.map(x => x.filter(i => !t[i].x && t[i].u[0].trim() !== '기존')).filter(x => x.length); };
+// 고른 줄 찾기(컴퓨터의 phMatch 와 같다): 자리와 글자가 모두 같은 줄을 먼저, 그다음 글자가 같은 다른 줄. 못 찾은 것은 lost
+function fixMatch(rows, fix) {
+  const same = (a, b) => a.length === b.length && a.every((v, i) => v === b[i]), on = new Set(), late = []; let lost = 0;
+  for (const f of fix || []) if (rows[f.i] && !on.has(f.i) && same(rows[f.i], f.u)) on.add(f.i); else late.push(f);
+  for (const f of late) { const i = rows.findIndex((r, n) => !on.has(n) && same(r, f.u)); if (i >= 0) on.add(i); else lost++; }
+  return { on, lost };
+}
+const fixArea = (t, on) => fmt(r2([...on].reduce((s, i) => s + (t[i].g ? 0 : parseFloat(t[i].u[5].replace(/,/g, '')) || 0), 0)));
+function fixTable(it, ro) {
+  const c = A.led && A.led.cases.find(x => x.id === it.case); if (!c) return null; const t = c.tbl || [], gs = fixGroups(t);
+  if (!t.length) return (c.units || []).length ? h('p', { class: 'asof', id: 'fixOld' }, '컴퓨터에서 대장을 새로 받으면 동별 위반면적 표에서 시정한 부분을 고를 수 있습니다.') : null;
+  const { on } = fixMatch(t.map(r => r.u), it.fix), sum = h('p', { class: 'total', id: 'fixSum' }), bs = new Map();
+  const all = gs.flat(), draw = () => { for (const [i, b] of bs) b.checked = on.has(i); sum.textContent = on.size ? `체크한 ${on.size}줄 · ${fixArea(t, on)}㎡` : '시정한 부분을 체크해 주세요'; };
+  const put = () => { it.fix = [...on].sort((a, b) => a - b).map(i => ({ i, u: t[i].u })); draw(); saveItem(it).catch(fail); };
+  const row = (r, i) => { const g = gs.find(x => x.includes(i)), u = r.u, b = h('input', { type: 'checkbox', 'data-fix': i, disabled: ro || !g, onchange: e => { for (const k of g) e.target.checked ? on.add(k) : on.delete(k); put(); } }); if (g) bs.set(i, b);
+    return h('label', { class: g ? '' : 'off' }, b, h('span', {}, h('b', {}, [u[1] && (/동$/.test(u[1]) ? u[1] : u[1] + '동'), u[2] && (/층$/.test(u[2]) ? u[2] : u[2] + '층'), u[0]].filter(Boolean).join(' ') || `${i + 1}번째 줄`), h('small', {}, [u[3], u[4], u[6]].filter(Boolean).join(' · '), r.x ? ` · 이미 시정(${kor(r.x)})` : u[0].trim() === '기존' ? ' · 적법한 부분' : '')), h('em', {}, r.g ? '위와 합침' : u[5] ? u[5] + '㎡' : '')); };
+  const el = h('section', { class: 'fix', id: 'fixTbl' }, h('div', { class: 'fh' }, h('b', {}, '시정한 부분 (동별 위반면적 표)'), !ro && gs.length > 1 ? h('button', { class: 'btn sm', id: 'fixAll', onclick: () => { const full = all.every(i => on.has(i)); on.clear(); if (!full) all.forEach(i => on.add(i)); put(); } }, '모두') : null), t.map(row), sum);
+  draw(); return el;
+}
+const fixAsk = async it => { const c = A.led && A.led.cases.find(x => x.id === it.case); return it.kind !== 'fix' || !c || !fixGroups(c.tbl).length || fixMatch(c.tbl.map(r => r.u), it.fix).on.size > 0 || ask('시정한 부분을 고르지 않았습니다', '동별 위반면적 표에서 시정한 부분을 체크하면 공문의 표에 그대로 들어갑니다. 고르지 않으면 컴퓨터에서 골라야 합니다.', [['고르기', false], ['이대로 두기', true]]); };
 // 대장에서 고르지 않고 바로 찍기: 사진 → 도면·치수 → 현장 정보
 const startNew = () => shoot({ id: hex(rnd(8)), case: '', addr: '', kind: 'map', date: ymd(new Date()), at: Date.now(), note: '', state: 'new', pics: [], info: { articles: [], period: 30 } });
 const saveItem = async it => { await V.putJ('item:' + it.id, it, it.state === 'new'); if (!A.items.includes(it)) A.items.unshift(it); };
@@ -182,8 +204,9 @@ async function shoot(it) {
 function itemPage(it) {
   const ro = it.state !== 'new', back = () => A.led && A.led.cases.some(c => c.id === it.case) && A.tab === 'led' ? detail(it.case) : main('out');
   const grid = h('div', { class: 'grid' }); page(back, bar(isNew(it) ? '새로 찍은 건' : `${KIND[it.kind]} 사진`, back), h('p', { class: 'asof' }, `${nameOf(it)} · ${kor(it.date)} 촬영`), grid,
+    it.kind === 'fix' ? fixTable(it, ro) : null,
     it.kind === 'fix' ? h('label', { class: 'f' }, '시정 내용', h('textarea', { id: 'fixNote', rows: 3, disabled: ro, placeholder: '예) 무단 증축 부분 철거', onchange: e => { it.note = e.target.value.slice(0, 1000); saveItem(it).catch(fail); } }, it.note)) : null,
-    ro ? h('p', { class: 'asof' }, '이미 보낸 것이라 고칠 수 없습니다. 고치려면 새로 찍어 주세요.') : h('div', { class: 'acts' }, h('button', { class: 'btn', id: 'addPic', onclick: () => shoot(it) }, '사진 더 찍기'), isNew(it) ? h('button', { class: 'btn pri', id: 'goInfo', onclick: () => infoPage(it) }, it.addr ? '현장 정보 고치기' : '다음: 현장 정보') : h('button', { class: 'btn pri', id: 'itemDone', onclick: async () => { document.activeElement && document.activeElement.blur(); main('out'); await autoSave(); } }, '다 했습니다')));
+    ro ? h('p', { class: 'asof' }, '이미 보낸 것이라 고칠 수 없습니다. 고치려면 새로 찍어 주세요.') : h('div', { class: 'acts' }, h('button', { class: 'btn', id: 'addPic', onclick: () => shoot(it) }, '사진 더 찍기'), isNew(it) ? h('button', { class: 'btn pri', id: 'goInfo', onclick: () => infoPage(it) }, it.addr ? '현장 정보 고치기' : '다음: 현장 정보') : h('button', { class: 'btn pri', id: 'itemDone', onclick: async () => { document.activeElement && document.activeElement.blur(); if (!(await fixAsk(it))) return; main('out'); await autoSave(); } }, '다 했습니다')));
   it.pics.forEach(async (p, i) => { const im = h('img', { alt: `사진 ${i + 1}` }), a = areaLines(p.shapes);
     grid.append(h('figure', {}, im, h('figcaption', {}, [capOf(it, i), a].filter(Boolean).join('\n') || (it.kind === 'map' ? '도면 없음' : `사진 ${i + 1}`)), ro ? null : h('div', { class: 'btns' }, it.kind === 'map' ? h('button', { class: 'btn sm', onclick: () => editor(it, p) }, '도면 고치기') : null,
       h('button', { class: 'btn sm bad', onclick: async () => { if (!(await ask('사진을 지울까요?', '지운 사진은 되돌릴 수 없습니다.', [['취소', false], ['지우기', true, 'bad']]))) return; dropPic(it, p); await saveItem(it); await V.del(`pic:${it.id}:${p.id}`); it.pics.length ? itemPage(it) : (await dropItem(it), main('out')); } }, '지우기'))));
@@ -224,7 +247,7 @@ function infoPage(it) {
     h('section', {}, h('h2', {}, '위반 내용'), pickOne('위반유형', 'inType', f.vtype || '', [['', '고르지 않음'], ...VTYPES.map(x => [x, x])], v => { f.vtype = v; }), h('p', { class: 'f' }, '위반조항 (건축법)'),
       h('div', { class: 'arts' }, ARTICLES.map(a => h('label', {}, h('input', { type: 'checkbox', value: a, checked: f.articles.includes(a), onchange: e => { f.articles = ARTICLES.filter(x => x === a ? e.target.checked : f.articles.includes(x)); keep(); } }), a))),
       pickOne('시정기간 (의견제출 기한)', 'inPeriod', f.period, [10, 15, 20, 30, 60, 90].map(n => [n, `${n}일`]), v => { f.period = +v; }), h('label', { class: 'f' }, '메모', h('textarea', { id: 'inNote', rows: 2, maxlength: 1000, onchange: e => { it.note = e.target.value.slice(0, 1000); keep(); } }, it.note))),
-    h('p', { class: 'asof' }, '컴퓨터에서 받으면 대장에 새 건으로 올리고 위치도와 사전통지 공문을 만듭니다. 건축주와 위반조항이 비어 있으면 컴퓨터에서 물어본 뒤 만듭니다.'),
+    h('p', { class: 'asof' }, '컴퓨터에서 받으면 대장에 새 건으로 올리고 위치도, 사전통지 공문, 처분사전통지서를 만듭니다. 건축주와 위반조항이 비어 있으면 컴퓨터에서 물어본 뒤 만듭니다.'),
     h('div', { class: 'acts' }, h('button', { class: 'btn pri big', id: 'infoDone', onclick: async () => { const a = document.activeElement; if (a) a.blur(); if (!it.addr) { $('#inAddr').focus(); return toast('지번을 적어 주세요', true); } const bad = it.pics.findIndex(p => { const x = String(areaOf(p)).trim(); return x && !num(x); }); if (bad >= 0) { $(`#inArea${bad}`).focus(); return toast('면적은 숫자로 적어 주세요(예: 16.12)', true); } await saveItem(it); main('out'); await autoSave(); } }, '다 적었습니다')));
   chk();
 }
@@ -278,7 +301,7 @@ const FILE_MAX = 15 << 20; // 메일에 붙일 수 있게 파일 하나를 15MB 
 async function pack(list) {
   const metas = [], blobs = [], used = []; let size = 0;
   for (const it of list) { const pics = [], bl = []; let n = 0; for (const [i, p] of it.pics.entries()) { const o = await V.get(`pic:${it.id}:${p.id}`); if (!o) throw new Error('저장된 사진을 찾을 수 없습니다: ' + it.addr); const { d, p: pl } = p.shapes.length ? await drawnPair(o, p.shapes) : { d: new Uint8Array(), p: new Uint8Array() }; pics.push({ o: o.length, d: d.length, p: pl.length, area: areaLines(p.shapes), note: capOf(it, i) || '' }); bl.push(o, d, pl); n += o.length + d.length + pl.length; }
-    if (used.length && (size + n > FILE_MAX || used.length >= 60)) break; size += n; used.push(it); blobs.push(...bl); metas.push({ id: it.id, case: it.case, addr: it.addr, kind: it.kind, date: it.date, note: it.note || '', pics, ...(isNew(it) ? { info: { ...it.info, units: it.pics.map(p => unitOf(it, p)).filter(Boolean) } } : {}) }); }
+    if (used.length && (size + n > FILE_MAX || used.length >= 60)) break; size += n; used.push(it); blobs.push(...bl); metas.push({ id: it.id, case: it.case, addr: it.addr, kind: it.kind, date: it.date, note: it.note || '', pics, ...(it.kind === 'fix' && (it.fix || []).length ? { fix: it.fix } : {}), ...(isNew(it) ? { info: { ...it.info, units: it.pics.map(p => unitOf(it, p)).filter(Boolean) } } : {}) }); }
   const meta = te.encode(JSON.stringify({ v: 2, phone: A.link.phone, items: metas })), len = new Uint8Array(4); new DataView(len.buffer).setUint32(0, meta.length);
   return { used, file: await VF.seal(A.link, 'photo', cat(len, meta, ...blobs)) };
 }
