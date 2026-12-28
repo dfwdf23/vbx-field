@@ -17,6 +17,21 @@ const DB = { db: null,
   get: k => DB.run('readonly', s => s.get(k)), set: (k, v) => DB.run('readwrite', s => { s.put(v, k); }), del: k => DB.run('readwrite', s => { s.delete(k); }),
   keys: () => DB.run('readonly', s => s.getAllKeys()), wipe: () => DB.run('readwrite', s => { s.clear(); }) };
 
+// 웹(아이폰 홈 화면 앱·브라우저)에서는 자료를 화면이 떠 있는 동안만 기억(MEM)에 둔다. 앱을 닫으면 저절로 사라지고, 남겨 둘 것은 암호 파일(.vbxs)로 저장해 다음에 불러온다.
+// 휴대폰에는 정보가 들어 있지 않은 열쇠(dk·vault)만 남는다. 아직 파일로 저장하거나 보내지 않은 사진과 연동 정보만은 잃지 않게 암호화한 채로 남겨 두고, 저장하면 지운다. 대장은 남겨 두지 않는다.
+// 안드로이드 설치 앱(N)은 예전 그대로 앱 안의 저장 공간을 쓴다.
+const WEB = !N, MEM = new Map();
+const BX = { rev: 0, saved: 0,
+  get: k => WEB ? Promise.resolve(MEM.get(k)) : DB.get(k),
+  async set(k, v, keep) { if (!WEB) return DB.set(k, v); MEM.set(k, v); BX.rev++; if (keep && k !== 'b:ledger') await DB.set(k, v); else await DB.del(k); },
+  async del(k) { if (WEB) { MEM.delete(k); BX.rev++; } await DB.del(k); },
+  keys: async () => WEB ? [...MEM.keys()] : DB.keys(),
+  dirty: () => WEB && BX.rev !== BX.saved,
+  // 지난번에 저장하지 못한 것을 기억으로 옮긴다. 예전 판이 남긴 대장도 여기서 거두고 지운다
+  async take() { for (const k of (await DB.keys()).filter(k => String(k).startsWith('b:'))) { if (!MEM.has(k)) { MEM.set(k, await DB.get(k)); BX.rev++; } if (k === 'b:ledger') await DB.del(k); } },
+  // 파일로 저장한 뒤 지운다. 저장이 끝났는지 확인할 수 없는 내려받기(sure=false)였으면 보내지 않은 사진만은 남겨 둔다(보내면 지워진다)
+  async clear(sure) { for (const k of (await DB.keys()).filter(k => String(k).startsWith('b:'))) if (sure || !/^b:(item|pic):/.test(k)) await DB.del(k); } };
+
 const gcm = async (key, data, aad) => { const iv = rnd(12); return cat(iv, new Uint8Array(await crypto.subtle.encrypt({ name: 'AES-GCM', iv, additionalData: aad || new Uint8Array() }, key, data))); };
 const ungcm = async (key, box, aad) => new Uint8Array(await crypto.subtle.decrypt({ name: 'AES-GCM', iv: box.slice(0, 12), additionalData: aad || new Uint8Array() }, key, box.slice(12)));
 const aesKey = raw => crypto.subtle.importKey('raw', raw, 'AES-GCM', false, ['encrypt', 'decrypt']);
@@ -49,11 +64,19 @@ const V = { mk: null, // 잠기면 null
   async enableBio(pin) { const raw = await V.raw(pin); if (!(await V.auth())) throw new Error('휴대폰 잠금해제를 확인하지 못했습니다'); const w = N.bioWrap(b64(raw)); raw.fill(0); if (!w) throw new Error('이 휴대폰에서는 지문·얼굴로 열기를 쓸 수 없습니다'); await DB.set('bio', w); },
   async unlockBio() { const w = await DB.get('bio'); if (!w || !(await V.auth())) return false; const r = N.bioUnwrap(w); if (r === '-') throw new Error('이 휴대폰의 얼굴 인식으로는 열 수 없습니다. 지문이나 비밀번호로 열어 주세요'); if (!r) { await DB.del('bio'); throw new Error('휴대폰의 지문·잠금 설정이 바뀌었습니다. 비밀번호로 열고 다시 켜 주세요'); } const raw = unb64(r); V.mk = await aesKey(raw); raw.fill(0); return true; },
   lock() { V.mk = null; },
-  async put(name, data) { if (!V.mk) throw new Error('잠겨 있습니다'); await DB.set('b:' + name, await gcm(V.mk, data, te.encode(name))); },
-  async get(name) { if (!V.mk) throw new Error('잠겨 있습니다'); const b = await DB.get('b:' + name); if (!b) return null; try { return await ungcm(V.mk, b, te.encode(name)); } catch { throw new Error('저장된 자료가 손상되었습니다'); } },
-  putJ: (n, o) => V.put(n, te.encode(JSON.stringify(o))), getJ: async n => { const b = await V.get(n); return b ? JSON.parse(td.decode(b)) : null; },
-  del: n => DB.del('b:' + n), list: async pre => (await DB.keys()).filter(k => String(k).startsWith('b:' + pre)).map(k => k.slice(2)),
-  async wipe() { V.mk = null; await DB.wipe(); if (N) N.wipe(); } };
+  async put(name, data, keep = true) { if (!V.mk) throw new Error('잠겨 있습니다'); await BX.set('b:' + name, await gcm(V.mk, data, te.encode(name)), keep); },
+  async get(name) { if (!V.mk) throw new Error('잠겨 있습니다'); const b = await BX.get('b:' + name); if (!b) return null; try { return await ungcm(V.mk, b, te.encode(name)); } catch { throw new Error('저장된 자료가 손상되었습니다'); } },
+  putJ: (n, o, keep) => V.put(n, te.encode(JSON.stringify(o)), keep), getJ: async n => { const b = await V.get(n); return b ? JSON.parse(td.decode(b)) : null; },
+  del: n => BX.del('b:' + n), list: async pre => (await BX.keys()).filter(k => String(k).startsWith('b:' + pre)).map(k => k.slice(2)),
+  // 보관 파일: 지금 기억하고 있는 것을 모두 주열쇠로 다시 싼다. 주열쇠는 이 휴대폰의 열쇠와 비밀번호가 둘 다 있어야 나오므로, 파일만 새어 나가면 아무도 열 수 없다
+  BOX: 'VBXS1\n', isBox: u => td.decode(u.subarray(0, 6)) === V.BOX,
+  async pack() { const e = [...MEM], head = te.encode(JSON.stringify(e.map(([k, v]) => [k, v.length]))), len = new Uint8Array(4); new DataView(len.buffer).setUint32(0, head.length); return cat(te.encode(V.BOX), await gcm(V.mk, cat(len, head, ...e.map(x => x[1])), te.encode(V.BOX))); },
+  async unpack(u) {
+    let p; try { p = await ungcm(V.mk, u.slice(6), te.encode(V.BOX)); } catch { throw new Error('이 파일을 열 수 없습니다. 이 휴대폰의 이 앱에서 저장한 파일인지 확인해 주세요(앱을 지우고 다시 설치했거나 파일이 끝까지 받아지지 않았으면 열리지 않습니다)'); }
+    const n = new DataView(p.buffer, p.byteOffset).getUint32(0), head = JSON.parse(td.decode(p.subarray(4, 4 + n))); let i = 4 + n; const had = MEM.size;
+    for (const [k, l] of head) { const v = p.slice(i, i += l); if (!/^b:(link|ledger|item:|pic:)/.test(k)) continue; if (!MEM.has(k)) MEM.set(k, v); }
+    if (had) BX.rev++; else BX.saved = BX.rev; }, // 파일에 있는 것 그대로이므로 다시 저장할 것이 없다
+  async wipe() { V.mk = null; MEM.clear(); BX.saved = BX.rev; await DB.wipe(); if (N) N.wipe(); } };
 
 // ───────── 컴퓨터와 주고받는 암호 파일(.vbxp) — phone.go 와 같은 규칙 ─────────
 const VF = { MAGIC: 'VBXP1\n',

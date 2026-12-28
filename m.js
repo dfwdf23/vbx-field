@@ -52,10 +52,34 @@ async function showLock() {
   if (bio) byBio().catch(fail);
 }
 async function afterUnlock() {
-  if (!A.link) { A.link = await V.getJ('link'); A.led = await V.getJ('ledger'); await loadItems(); if (!A.link) return welcome(); main(); }
+  if (!A.link && !A.skip) { if (WEB) await BX.take(); A.link = await V.getJ('link'); A.led = await V.getJ('ledger'); await loadItems(); if (!A.link) return WEB ? begin() : welcome(); main(); if (A.led) autoSave().catch(fail); }
   if (A.incoming) { const u = A.incoming; A.incoming = null; await takeLedger(u); }
 }
 async function loadItems() { A.items = []; for (const k of await V.list('item:')) { const it = await V.getJ(k); if (it) A.items.push(it); } A.items.sort((a, b) => b.at - a.at); }
+
+// ───────── 보관 파일(웹에서만): 닫으면 지워지므로 파일로 저장하고, 다시 켤 때 불러올지 고른다 ─────────
+function begin(why) {
+  const n = A.items.filter(i => i.state === 'new' && i.pics.length).length;
+  page(null, h('div', { class: 'hello' }, h('div', { class: 'logo' }), h('h1', {}, '저장한 정보를 불러올까요?'), h('p', {}, why || '앱을 닫을 때 대장과 사진을 이 휴대폰에서 지웠습니다. 저장해 둔 파일을 고르면 그대로 이어서 쓸 수 있습니다.'),
+    n ? h('p', {}, `아직 보내지 않은 사진 ${n}건은 잃지 않게 이 휴대폰에 암호화해 남겨 두었습니다.`) : null,
+    h('button', { class: 'btn pri big', id: 'loadBox', onclick: pickBox }, '저장한 파일 불러오기'), h('button', { class: 'btn big', id: 'noLoad', onclick: () => { A.skip = true; main(n ? 'out' : 'led'); } }, '불러오지 않고 시작'),
+    h('p', { class: 'asof' }, '파일 이름은 “위반현장보관_날짜.vbxs”이고 “파일” 앱에 있습니다. 파일이 없으면 컴퓨터와 다시 연동하면 됩니다.'), h('button', { class: 'btn sm', id: 'relink', onclick: () => scanQR(true) }, '컴퓨터와 다시 연동하기')));
+}
+async function pickBox() { const f = (await pickFile(null))[0]; if (!f) return; const u = new Uint8Array(await f.arrayBuffer()); if (V.isBox(u)) return loadBox(u); if (!A.link) throw new Error('앱에서 저장한 보관 파일(.vbxs)을 골라 주세요'); await takeLedger(u); }
+async function loadBox(u) {
+  await busy('불러오는 중', () => V.unpack(u)); A.link = await V.getJ('link'); A.led = await V.getJ('ledger'); await loadItems(); A.skip = false; if (!A.link) return begin('이 파일에는 연동 정보가 없습니다. 더 나중에 저장한 파일을 골라 주세요.');
+  main('led'); toast(`불러왔습니다 (대장 ${A.led ? A.led.cases.length.toLocaleString() : 0}건, 사진 ${A.items.length}건)`);
+}
+async function saveBox() {
+  const rev = BX.rev, d = new Date(), name = `위반현장보관_${String(d.getFullYear()).slice(2)}${pad(d.getMonth() + 1)}${pad(d.getDate())}_${pad(d.getHours())}${pad(d.getMinutes())}${pad(d.getSeconds())}.vbxs`, u = await busy('저장할 파일을 만드는 중', () => V.pack());
+  // 아이폰은 웹이 혼자서 파일을 저장하지 못하게 막아 두어, 사용자가 한 번 눌러야 한다. 다른 휴대폰은 묻지 않고 저장한다
+  if (isIOS && !(await ask('파일로 저장해 두세요', '앱을 닫으면 대장과 사진이 이 휴대폰에서 지워집니다. 아래 단추를 누르고 “파일에 저장”을 고르세요. 이 휴대폰에서 비밀번호를 눌러야만 열리는 파일입니다.', [['나중에', false], ['파일로 저장', true, 'pri']]))) return false;
+  const r = await handOver(name, u, !isIOS); if (!r) return false;
+  if (BX.rev === rev) { BX.saved = rev; await BX.clear(r === 'shared'); } return true;
+}
+const autoSave = async quiet => { if (!WEB || !A.link || !BX.dirty() || (quiet && isIOS)) return; if (await saveBox()) { if (['led', 'out', 'set'].includes(A.tab) && $('#keep')) $('#keep').replaceWith(keepBar()); toast('파일로 저장했습니다'); } };
+const keepBar = () => !WEB ? null : h('div', { id: 'keep', class: BX.dirty() ? 'no' : '' }, h('span', {}, !A.link ? '저장한 정보를 불러오지 않았습니다' : BX.dirty() ? '아직 파일로 저장하지 않은 것이 있습니다' : '파일로 저장했습니다. 앱을 닫으면 이 휴대폰에서 지워집니다'),
+  !A.link ? h('button', { class: 'btn sm', onclick: pickBox }, '불러오기') : BX.dirty() ? h('button', { class: 'btn sm pri', id: 'saveBox', onclick: () => autoSave() }, '파일로 저장') : null);
 
 // ───────── 처음 한 번: 연동 ─────────
 function welcome() {
@@ -74,7 +98,7 @@ async function camera(video, big) {
   video.srcObject = st; video.setAttribute('playsinline', ''); video.muted = true; await video.play(); return () => st.getTracks().forEach(t => t.stop());
 }
 async function scanQR(again) {
-  const video = h('video', { playsinline: true, muted: true }); let stop = () => {}, run = true, seen = false; const quit = () => { run = false; stop(); again ? settings() : welcome(); }; A.stopCam = () => { run = false; stop(); };
+  const video = h('video', { playsinline: true, muted: true }); let stop = () => {}, run = true, seen = false; const quit = () => { run = false; stop(); again ? (A.link || A.skip ? settings() : begin()) : welcome(); }; A.stopCam = () => { run = false; stop(); };
   page(quit, h('div', { class: 'cam' }, video, h('div', { class: 'frame' }), h('p', { class: 'hint' }, '컴퓨터 화면의 QR을 네모 안에 맞춰 주세요'), h('button', { class: 'close', 'aria-label': '닫기', onclick: quit }, '×')));
   try { stop = await camera(video); } catch (e) { fail(e); return quit(); }
   if (!run) return stop();
@@ -99,11 +123,12 @@ const tabs = () => h('nav', {}, [['led', '대장'], ['out', '보낼 것'], ['set
 function pickFile(accept, multiple) { return new Promise(ok => { const i = h('input', { type: 'file', accept, multiple, hidden: true, onchange: () => { ok([...i.files]); i.remove(); } }); document.body.append(i); i.click(); }); }
 async function pickLedger() { const f = (await pickFile(null))[0]; if (f) await takeLedger(new Uint8Array(await f.arrayBuffer())); }
 async function takeLedger(u) {
+  if (V.isBox(u)) { if (!WEB) return toast('이 앱에서 열 수 있는 파일이 아닙니다', true); return loadBox(u).catch(fail); } if (!A.link) return begin('대장 파일을 열려면 연동 정보가 있어야 합니다. 저장한 파일을 먼저 불러와 주세요.');
   try {
     const d = JSON.parse(td.decode(await VF.open(A.link, 'ledger', u))); if (d.v !== 1 || !Array.isArray(d.cases)) throw new Error('대장 파일의 내용이 올바르지 않습니다');
     if (A.led && A.led.at > d.at && !(await ask('더 오래된 대장입니다', `지금 대장은 ${when(A.led.at)}, 고른 파일은 ${when(d.at)}에 만든 것입니다. 바꿀까요?`, [['그대로 두기', false], ['바꾸기', true, 'pri']]))) return;
-    await V.putJ('ledger', d); A.led = d; const got = new Set(d.got || []); for (const it of A.items) if (it.state !== 'got' && got.has(it.id)) { it.state = 'got'; await V.putJ('item:' + it.id, it); }
-    main('led'); toast(`대장을 받았습니다 (${d.cases.length.toLocaleString()}건)`);
+    await V.putJ('ledger', d); A.led = d; const got = new Set(d.got || []); for (const it of A.items) if (it.state !== 'got' && got.has(it.id)) { it.state = 'got'; await saveItem(it); }
+    main('led'); toast(`대장을 받았습니다 (${d.cases.length.toLocaleString()}건)`); await autoSave();
   } catch (e) { fail(e); }
 }
 const nz = s => String(s || '').replace(/\s+/g, '').toLowerCase();
@@ -114,7 +139,7 @@ function ledger() {
   const draw = () => { const q = nz(A.q), rows = L.cases.filter(c => (!A.stage || c.stage === A.stage) && (!q || nz(c.addr + c.dong + c.owner + c.no + c.type).includes(q)));
     list.replaceChildren(...(rows.length ? rows.slice(0, lim).map(c => h('button', { class: 'row', 'data-id': c.id, onclick: () => detail(c.id) }, h('b', {}, c.addr || '(주소 없음)'), h('span', {}, [c.owner, c.type, c.area ? `${c.area}㎡` : ''].filter(Boolean).join(' · ')), h('em', { class: 'st' }, c.stage))) : [h('p', { class: 'empty' }, '찾는 건이 없습니다')])); more.hidden = rows.length <= lim; cnt.textContent = `${rows.length.toLocaleString()}건`; };
   const cnt = h('span'); more.addEventListener('click', () => { lim += 100; draw(); });
-  page(null, bar('위반 대장', null, h('button', { class: 'btn sm', id: 'newLed', onclick: pickLedger }, '대장 새로 받기')),
+  page(null, bar('위반 대장', null, h('button', { class: 'btn sm', id: 'newLed', onclick: pickLedger }, '대장 새로 받기')), keepBar(),
     h('div', { class: 'acts' }, newBtn()), L ? [h('p', { class: 'asof' }, `${when(L.at)} 기준 · `, cnt), h('input', { class: 'search', type: 'search', placeholder: '지번·건축주로 찾기', value: A.q, oninput: e => { A.q = e.target.value; lim = 60; draw(); } }),
       h('div', { class: 'chips' }, ['', ...stages].map(s => h('button', { class: A.stage === s ? 'on' : '', onclick: () => { A.stage = s; ledger(); } }, s || '전체'))), list, more]
       : h('div', { class: 'empty' }, h('h2', {}, '아직 받은 대장이 없습니다'), h('p', {}, '대장이 없어도 위의 단추로 사진을 찍고 도면을 그릴 수 있습니다.'), h('p', {}, '대장을 보려면 컴퓨터의 휴대폰 메뉴에서 [대장 보내기]를 눌러 파일을 만들고, 카톡이나 메일로 이 휴대폰에 보내 주세요.'), h('p', {}, N ? '받은 파일을 누르면 이 앱으로 열립니다. 안 열리면 아래 단추로 고르세요.' : '받은 파일을 “파일” 앱에 저장한 뒤 아래 단추로 고르세요.'), h('button', { class: 'btn big', onclick: pickLedger }, '대장 파일 고르기')), tabs());
@@ -138,7 +163,7 @@ async function startItem(c, kind) {
 }
 // 대장에서 고르지 않고 바로 찍기: 사진 → 도면·치수 → 현장 정보
 const startNew = () => shoot({ id: hex(rnd(8)), case: '', addr: '', kind: 'map', date: ymd(new Date()), at: Date.now(), note: '', state: 'new', pics: [], info: { articles: [], period: 30 } });
-const saveItem = async it => { await V.putJ('item:' + it.id, it); if (!A.items.includes(it)) A.items.unshift(it); };
+const saveItem = async it => { await V.putJ('item:' + it.id, it, it.state === 'new'); if (!A.items.includes(it)) A.items.unshift(it); };
 async function addPhoto(it, src, w, hh) {
   if (it.pics.length >= 10) throw new Error('한 건에 사진은 10장까지 넣을 수 있습니다');
   const o = await shrink(src, w, hh), p = { id: hex(rnd(6)), shapes: [], note: '', o: o.length }; await V.put(`pic:${it.id}:${p.id}`, o); it.pics.push(p); await saveItem(it); return p;
@@ -156,10 +181,10 @@ function itemPage(it) {
   const ro = it.state !== 'new', back = () => A.led && A.led.cases.some(c => c.id === it.case) && A.tab === 'led' ? detail(it.case) : main('out');
   const grid = h('div', { class: 'grid' }); page(back, bar(isNew(it) ? '새로 찍은 건' : `${KIND[it.kind]} 사진`, back), h('p', { class: 'asof' }, `${nameOf(it)} · ${kor(it.date)} 촬영`), grid,
     it.kind === 'fix' ? h('label', { class: 'f' }, '시정 내용', h('textarea', { id: 'fixNote', rows: 3, disabled: ro, placeholder: '예) 무단 증축 부분 철거', onchange: e => { it.note = e.target.value.slice(0, 1000); saveItem(it).catch(fail); } }, it.note)) : null,
-    ro ? h('p', { class: 'asof' }, '이미 보낸 것이라 고칠 수 없습니다. 고치려면 새로 찍어 주세요.') : h('div', { class: 'acts' }, h('button', { class: 'btn', id: 'addPic', onclick: () => shoot(it) }, '사진 더 찍기'), isNew(it) ? h('button', { class: 'btn pri', id: 'goInfo', onclick: () => infoPage(it) }, it.addr ? '현장 정보 고치기' : '다음: 현장 정보') : h('button', { class: 'btn pri', id: 'itemDone', onclick: async () => { document.activeElement && document.activeElement.blur(); main('out'); } }, '다 했습니다')));
+    ro ? h('p', { class: 'asof' }, '이미 보낸 것이라 고칠 수 없습니다. 고치려면 새로 찍어 주세요.') : h('div', { class: 'acts' }, h('button', { class: 'btn', id: 'addPic', onclick: () => shoot(it) }, '사진 더 찍기'), isNew(it) ? h('button', { class: 'btn pri', id: 'goInfo', onclick: () => infoPage(it) }, it.addr ? '현장 정보 고치기' : '다음: 현장 정보') : h('button', { class: 'btn pri', id: 'itemDone', onclick: async () => { document.activeElement && document.activeElement.blur(); main('out'); await autoSave(); } }, '다 했습니다')));
   it.pics.forEach(async (p, i) => { const im = h('img', { alt: `사진 ${i + 1}` }), a = areaLines(p.shapes);
     grid.append(h('figure', {}, im, h('figcaption', {}, [capOf(it, i), a].filter(Boolean).join('\n') || (it.kind === 'map' ? '도면 없음' : `사진 ${i + 1}`)), ro ? null : h('div', { class: 'btns' }, it.kind === 'map' ? h('button', { class: 'btn sm', onclick: () => editor(it, p) }, '도면 고치기') : null,
-      h('button', { class: 'btn sm bad', onclick: async () => { if (!(await ask('사진을 지울까요?', '지운 사진은 되돌릴 수 없습니다.', [['취소', false], ['지우기', true, 'bad']]))) return; it.pics = it.pics.filter(x => x !== p); await saveItem(it); await V.del(`pic:${it.id}:${p.id}`); it.pics.length ? itemPage(it) : (await dropItem(it), main('out')); } }, '지우기'))));
+      h('button', { class: 'btn sm bad', onclick: async () => { if (!(await ask('사진을 지울까요?', '지운 사진은 되돌릴 수 없습니다.', [['취소', false], ['지우기', true, 'bad']]))) return; dropPic(it, p); await saveItem(it); await V.del(`pic:${it.id}:${p.id}`); it.pics.length ? itemPage(it) : (await dropItem(it), main('out')); } }, '지우기'))));
     try { const o = await V.get(`pic:${it.id}:${p.id}`); if (o) { const r = p.shapes.length ? await drawnPair(o, p.shapes) : null; im.src = picURL(r ? r.d : o); if (r && r.p.length) im.after(h('img', { class: 'plan', alt: '치수 도면', src: picURL(r.p) })); } } catch (e) { fail(e); } });
 }
 const dropItem = async it => { for (const p of it.pics) await V.del(`pic:${it.id}:${p.id}`); await V.del('item:' + it.id); A.items = A.items.filter(x => x !== it); };
@@ -168,23 +193,37 @@ const dropItem = async it => { for (const p of it.pics) await V.del(`pic:${it.id
 const VTYPES = ['무단증축', '무단신축', '무단용도변경', '무단대수선', '가설건축물', '조경·공지 훼손', '기타'], UKINDS = ['증축', '신축', '개축', '용도변경', '대수선', '가설건축물', '기존'];
 const ARTICLES = ['제11조(건축허가)', '제14조(건축신고)', '제16조(허가·신고사항의 변경)', '제19조(용도변경)', '제20조(가설건축물)', '제22조(건축물의 사용승인)', '제42조(대지의 조경)', '제44조(대지와 도로의 관계)', '제46조(건축선의 지정)', '제47조(건축선에 따른 건축제한)', '제55조(건축물의 건폐율)', '제56조(건축물의 용적률)', '제58조(대지 안의 공지)', '제60조(건축물의 높이 제한)', '제61조(일조 등의 확보를 위한 높이 제한)', '제83조(옹벽 등의 공작물에의 준용)'];
 // 사진마다 표의 한 줄. 면적은 도면에서 계산한 값이고, 직접 적으면 그 값을 쓴다
+// "사진 ○의 정보와 동일"(p.same = 기준 사진 번호): 구분·용도·구조·동·층·행위년도만 같게 쓴다. 사진마다 다른 위반이므로 면적과 표의 줄은 따로다
+const rootOf = (it, p) => { for (let n = 0; n < it.pics.length && p.same; n++) { const r = it.pics.find(x => x.id === p.same); if (!r) break; p = r; } return p; };
 const areaOf = p => p.u && p.u.area != null ? p.u.area : (a => a ? fmt(a) : '')(p.shapes.reduce((n, s) => r2(n + shapeArea(s)), 0));
-const unitOf = p => { const a = num(areaOf(p)), u = p.u || {}; return a ? { kind: u.kind || '증축', dong: u.dong || '', floor: u.floor || '', use: u.use || '', structure: u.structure || '', area: fmt(a), year: u.year || '' } : null; };
-const capOf = (it, i) => { const p = it.pics[i]; return isNew(it) && /^\d*$/.test(p.note || '') ? [i + 1, p.u && p.u.use, p.u && p.u.structure].filter(Boolean).join(' ') : p.note; };
+const unitOf = (it, p) => { const a = num(areaOf(p)), u = rootOf(it, p).u || {}; return a ? { kind: u.kind || '증축', dong: u.dong || '', floor: u.floor || '', use: u.use || '', structure: u.structure || '', area: fmt(a), year: u.year || '' } : null; };
+const capOf = (it, i) => { const p = it.pics[i], u = rootOf(it, p).u; return isNew(it) && /^\d*$/.test(p.note || '') ? [i + 1, u && u.use, u && u.structure].filter(Boolean).join(' ') : p.note; };
+// 사진을 뺀다. 기준 사진이면 그 정보를 쓰던 사진 가운데 맨 앞 것이 이어받는다(면적은 자기 것)
+function dropPic(it, p) {
+  const kids = it.pics.filter(x => x.same === p.id), to = p.same || (kids[0] && kids[0].id);
+  if (kids.length && !p.same) { kids[0].u = { ...p.u, area: kids[0].u && kids[0].u.area }; delete kids[0].same; }
+  for (const k of kids) if (k.id !== to) k.same = to;
+  it.pics = it.pics.filter(x => x !== p);
+}
 function infoPage(it) {
   const f = it.info, t = v => v.replace(/\s+/g, ' ').trim(), keep = () => saveItem(it).catch(fail), back = () => itemPage(it);
   const txt = (label, id, val, set, ph, at) => h('label', { class: 'f' }, label, h('input', { type: 'text', id, autocomplete: 'off', maxlength: 40, value: val || '', placeholder: ph, onchange: e => { set(t(e.target.value)); keep(); }, ...at }));
   const pickOne = (label, id, val, opts, set) => { const s = h('select', { id, onchange: e => { set(e.target.value); keep(); } }, opts.map(([v, n]) => h('option', { value: v }, n))); s.value = String(val); return h('label', { class: 'f' }, label, s); };
   const same = h('p', { class: 'asof' }), chk = () => { const k = nz(it.addr); same.textContent = k && A.led && A.led.cases.some(c => { const a = nz(c.addr); return a === k || a.endsWith(k) || k.endsWith(a); }) ? '대장에 같은 지번이 있습니다. 컴퓨터에서 받을 때 그 건에 넣을지 새로 등록할지 물어봅니다.' : ''; };
+  const units = h('div'), drawUnits = () => units.replaceChildren(...it.pics.map((p, i) => { const u = p.u = p.u || {}, set = k => v => { u[k] = v; }, r = rootOf(it, p), area = txt('면적 (㎡)', `inArea${i}`, areaOf(p), v => { u.area = v; }, '', { inputmode: 'decimal', maxlength: 10 });
+    const pick = i ? pickOne('이 사진의 정보', `inSame${i}`, r === p ? '' : r.id, [['', '직접 적기'], ...it.pics.slice(0, i).flatMap((x, k) => rootOf(it, x) === x ? [[x.id, `사진 ${k + 1}의 정보와 동일`]] : [])], v => { if (v) p.same = v; else delete p.same; drawUnits(); }) : null;
+    if (r !== p) return h('section', { class: 'unit' }, h('h2', {}, `사진 ${i + 1}의 건축물`), pick, area, h('p', { class: 'asof' }, `구분·용도·구조·동·층·행위년도는 사진 ${it.pics.indexOf(r) + 1}과 같게 씁니다. 면적은 이 사진 것이고, 위치도와 공문의 표에도 따로 들어갑니다.`));
+    return h('section', { class: 'unit' }, h('h2', {}, `사진 ${i + 1}의 건축물`), pick, h('div', { class: 'dims' }, pickOne('구분', `inKind${i}`, u.kind || '증축', UKINDS.map(x => [x, x]), set('kind')),
+      area, txt('용도', `inUse${i}`, u.use, set('use'), '예) 창고'), txt('구조', `inStr${i}`, u.structure, set('structure'), '예) 철골조'), txt('동', `inDong${i}`, u.dong, set('dong'), '예) 1'), txt('층', `inFloor${i}`, u.floor, set('floor'), '예) 1'), txt('행위년도', `inYear${i}`, u.year, set('year'), '예) 2024년')), h('p', { class: 'asof' }, '면적이 비어 있으면 공문의 표에 넣지 않습니다.')); }));
+  drawUnits();
   page(back, bar('현장 정보', back),
     h('section', {}, h('h2', {}, '위치와 건축주'), txt('지번 (꼭 적어 주세요)', 'inAddr', it.addr, v => { it.addr = v; chk(); }, '예) ○○읍 ○○리 123-4', { maxlength: 200 }), same, txt('건축주', 'inOwner', f.owner, v => { f.owner = v; }, '모르면 비워 두세요', { maxlength: 60 }), txt('건축주 주소', 'inOwnerAddr', f.ownerAddr, v => { f.ownerAddr = v; }, '모르면 비워 두세요', { maxlength: 200 }), txt('지역지구', 'inZone', f.zone, v => { f.zone = v; }, '예) 계획관리지역', { maxlength: 100 })),
-    it.pics.map((p, i) => { const u = p.u = p.u || {}, set = k => v => { u[k] = v; }; return h('section', { class: 'unit' }, h('h2', {}, `사진 ${i + 1}의 건축물`), h('div', { class: 'dims' }, pickOne('구분', `inKind${i}`, u.kind || '증축', UKINDS.map(x => [x, x]), set('kind')),
-      txt('면적 (㎡)', `inArea${i}`, areaOf(p), v => { u.area = v; }, '', { inputmode: 'decimal', maxlength: 10 }), txt('용도', `inUse${i}`, u.use, set('use'), '예) 창고'), txt('구조', `inStr${i}`, u.structure, set('structure'), '예) 철골조'), txt('동', `inDong${i}`, u.dong, set('dong'), '예) 1'), txt('층', `inFloor${i}`, u.floor, set('floor'), '예) 1'), txt('행위년도', `inYear${i}`, u.year, set('year'), '예) 2024년')), h('p', { class: 'asof' }, '면적이 비어 있으면 공문의 표에 넣지 않습니다.')); }),
+    units,
     h('section', {}, h('h2', {}, '위반 내용'), pickOne('위반유형', 'inType', f.vtype || '', [['', '고르지 않음'], ...VTYPES.map(x => [x, x])], v => { f.vtype = v; }), h('p', { class: 'f' }, '위반조항 (건축법)'),
       h('div', { class: 'arts' }, ARTICLES.map(a => h('label', {}, h('input', { type: 'checkbox', value: a, checked: f.articles.includes(a), onchange: e => { f.articles = ARTICLES.filter(x => x === a ? e.target.checked : f.articles.includes(x)); keep(); } }), a))),
       pickOne('시정기간 (의견제출 기한)', 'inPeriod', f.period, [10, 15, 20, 30, 60, 90].map(n => [n, `${n}일`]), v => { f.period = +v; }), h('label', { class: 'f' }, '메모', h('textarea', { id: 'inNote', rows: 2, maxlength: 1000, onchange: e => { it.note = e.target.value.slice(0, 1000); keep(); } }, it.note))),
     h('p', { class: 'asof' }, '컴퓨터에서 받으면 대장에 새 건으로 올리고 위치도와 사전통지 공문을 만듭니다. 건축주와 위반조항이 비어 있으면 컴퓨터에서 물어본 뒤 만듭니다.'),
-    h('div', { class: 'acts' }, h('button', { class: 'btn pri big', id: 'infoDone', onclick: async () => { const a = document.activeElement; if (a) a.blur(); if (!it.addr) { $('#inAddr').focus(); return toast('지번을 적어 주세요', true); } const bad = it.pics.findIndex(p => { const x = String(areaOf(p)).trim(); return x && !num(x); }); if (bad >= 0) { $(`#inArea${bad}`).focus(); return toast('면적은 숫자로 적어 주세요(예: 16.12)', true); } await saveItem(it); main('out'); } }, '다 적었습니다')));
+    h('div', { class: 'acts' }, h('button', { class: 'btn pri big', id: 'infoDone', onclick: async () => { const a = document.activeElement; if (a) a.blur(); if (!it.addr) { $('#inAddr').focus(); return toast('지번을 적어 주세요', true); } const bad = it.pics.findIndex(p => { const x = String(areaOf(p)).trim(); return x && !num(x); }); if (bad >= 0) { $(`#inArea${bad}`).focus(); return toast('면적은 숫자로 적어 주세요(예: 16.12)', true); } await saveItem(it); main('out'); await autoSave(); } }, '다 적었습니다')));
   chk();
 }
 
@@ -237,43 +276,43 @@ const FILE_MAX = 15 << 20; // 메일에 붙일 수 있게 파일 하나를 15MB 
 async function pack(list) {
   const metas = [], blobs = [], used = []; let size = 0;
   for (const it of list) { const pics = [], bl = []; let n = 0; for (const [i, p] of it.pics.entries()) { const o = await V.get(`pic:${it.id}:${p.id}`); if (!o) throw new Error('저장된 사진을 찾을 수 없습니다: ' + it.addr); const { d, p: pl } = p.shapes.length ? await drawnPair(o, p.shapes) : { d: new Uint8Array(), p: new Uint8Array() }; pics.push({ o: o.length, d: d.length, p: pl.length, area: areaLines(p.shapes), note: capOf(it, i) || '' }); bl.push(o, d, pl); n += o.length + d.length + pl.length; }
-    if (used.length && (size + n > FILE_MAX || used.length >= 60)) break; size += n; used.push(it); blobs.push(...bl); metas.push({ id: it.id, case: it.case, addr: it.addr, kind: it.kind, date: it.date, note: it.note || '', pics, ...(isNew(it) ? { info: { ...it.info, units: it.pics.map(unitOf).filter(Boolean) } } : {}) }); }
+    if (used.length && (size + n > FILE_MAX || used.length >= 60)) break; size += n; used.push(it); blobs.push(...bl); metas.push({ id: it.id, case: it.case, addr: it.addr, kind: it.kind, date: it.date, note: it.note || '', pics, ...(isNew(it) ? { info: { ...it.info, units: it.pics.map(p => unitOf(it, p)).filter(Boolean) } } : {}) }); }
   const meta = te.encode(JSON.stringify({ v: 2, phone: A.link.phone, items: metas })), len = new Uint8Array(4); new DataView(len.buffer).setUint32(0, meta.length);
   return { used, file: await VF.seal(A.link, 'photo', cat(len, meta, ...blobs)) };
 }
 async function send(list) {
-  if (!list.length) return;
+  if (!list.length) return; if (!A.link) return begin('컴퓨터로 보내려면 연동 정보가 있어야 합니다. 저장한 파일을 먼저 불러와 주세요. 찍은 사진은 그대로 있습니다.');
   const { used, file } = await busy('보낼 파일을 만드는 중', () => pack(list)), d = new Date(), name = `위반현장_${String(d.getFullYear()).slice(2)}${pad(d.getMonth() + 1)}${pad(d.getDate())}_${pad(d.getHours())}${pad(d.getMinutes())}${pad(d.getSeconds())}.vbxp`;
   const rest = list.length - used.length;
   if (!(await ask('보낼 파일이 준비됐습니다', [h('p', {}, `${used.length}건, ${(file.length / 1048576).toFixed(1)}MB. 카톡(나와의 채팅)이나 메일로 보내고, 컴퓨터에서 내려받아 주세요.`), h('p', {}, '연동한 컴퓨터만 열 수 있는 파일입니다.'), rest ? h('p', {}, `파일이 커서 ${rest}건은 다음에 이어서 보냅니다.`) : null], [['취소', false], ['보내기', true, 'pri']]))) return;
   if (!(await handOver(name, file))) return;
-  for (const it of used) { it.state = 'sent'; it.sentAt = Date.now(); await saveItem(it); }
-  main('out'); toast(rest ? `보냈습니다. ${rest}건이 더 남았습니다` : '보냈습니다');
+  for (const it of used) { it.state = 'sent'; it.sentAt = Date.now(); await saveItem(it); if (WEB) for (const p of it.pics) await DB.del(`b:pic:${it.id}:${p.id}`); }
+  main('out'); toast(rest ? `보냈습니다. ${rest}건이 더 남았습니다` : '보냈습니다'); await autoSave(true);
 }
-async function handOver(name, u) {
+async function handOver(name, u, down) {
   if (N) { if (!N.share(name, b64(u))) throw new Error('보낼 파일을 만들지 못했습니다(남은 공간을 확인해 주세요)'); return true; }
   const f = new File([u], name, { type: 'application/octet-stream' });
-  if (navigator.canShare && navigator.canShare({ files: [f] })) { try { await navigator.share({ files: [f] }); return true; } catch (e) { if (e.name === 'AbortError') return false; } }
+  if (!down && navigator.canShare && navigator.canShare({ files: [f] })) { try { await navigator.share({ files: [f] }); return 'shared'; } catch (e) { if (e.name === 'AbortError') return false; } }
   const url = URL.createObjectURL(f), a = h('a', { href: url, download: name }); document.body.append(a); a.click(); a.remove(); setTimeout(() => URL.revokeObjectURL(url), 60000); return true;
 }
 function outbox() {
   A.tab = 'out'; const nw = unsent(), old = A.items.filter(i => i.state !== 'new'), empty = A.items.filter(i => i.state === 'new' && !(i.pics.length && i.addr));
-  page(() => main('led'), bar('보낼 것'), nw.length ? [h('div', { class: 'list' }, nw.map(itemRow)), h('div', { class: 'acts' }, h('button', { class: 'btn pri big', id: 'send', onclick: () => send([...nw].reverse()) }, `컴퓨터로 보내기 (${nw.length}건)`))] : h('p', { class: 'empty' }, empty.length ? '아래 건의 빠진 것을 채우면 보낼 수 있습니다.' : '보낼 것이 없습니다. 바로 사진을 찍거나 대장에서 건을 골라 주세요.'), h('div', { class: 'acts' }, h('button', { class: 'btn', id: 'fresh', onclick: startNew }, '사진 찍고 새로 등록')),
+  page(() => main('led'), bar('보낼 것'), keepBar(), nw.length ? [h('div', { class: 'list' }, nw.map(itemRow)), h('div', { class: 'acts' }, h('button', { class: 'btn pri big', id: 'send', onclick: () => send([...nw].reverse()) }, `컴퓨터로 보내기 (${nw.length}건)`))] : h('p', { class: 'empty' }, empty.length ? '아래 건의 빠진 것을 채우면 보낼 수 있습니다.' : '보낼 것이 없습니다. 바로 사진을 찍거나 대장에서 건을 골라 주세요.'), h('div', { class: 'acts' }, h('button', { class: 'btn', id: 'fresh', onclick: startNew }, '사진 찍고 새로 등록')),
     empty.length ? h('div', { class: 'list' }, empty.map(itemRow)) : null,
     old.length ? [h('h2', { class: 'sec' }, '보낸 것'), h('div', { class: 'list' }, old.map(it => h('div', { class: 'pair' }, itemRow(it), it.state === 'sent' ? h('button', { class: 'btn sm', onclick: () => send([it]) }, '다시') : null))),
-      h('div', { class: 'acts' }, h('button', { class: 'btn', id: 'clean', onclick: async () => { const g = old.filter(i => i.state === 'got'), s = old.length - g.length; if (!g.length) return ask('지울 것이 없습니다', '컴퓨터에 도착한 것이 확인된 사진만 지울 수 있습니다. 컴퓨터에서 대장을 새로 받으면 도착 여부가 표시됩니다.'); if (!(await ask('도착한 사진 지우기', `컴퓨터에 도착한 ${g.length}건을 이 휴대폰에서 지웁니다.${s ? ` 아직 확인되지 않은 ${s}건은 남겨 둡니다.` : ''}`, [['취소', false], ['지우기', true, 'bad']]))) return; for (const it of g) await dropItem(it); outbox(); } }, '컴퓨터에 도착한 것 지우기'))] : null, tabs());
+      h('div', { class: 'acts' }, h('button', { class: 'btn', id: 'clean', onclick: async () => { const g = old.filter(i => i.state === 'got'), s = old.length - g.length; if (!g.length) return ask('지울 것이 없습니다', '컴퓨터에 도착한 것이 확인된 사진만 지울 수 있습니다. 컴퓨터에서 대장을 새로 받으면 도착 여부가 표시됩니다.'); if (!(await ask('도착한 사진 지우기', `컴퓨터에 도착한 ${g.length}건을 이 휴대폰에서 지웁니다.${s ? ` 아직 확인되지 않은 ${s}건은 남겨 둡니다.` : ''}`, [['취소', false], ['지우기', true, 'bad']]))) return; for (const it of g) await dropItem(it); outbox(); await autoSave(true); } }, '컴퓨터에 도착한 것 지우기'))] : null, tabs());
 }
 
 // ───────── 설정 ─────────
 async function settings() {
   A.tab = 'set'; const bio = V.bioReady(), on = bio && await V.bioOn();
   const askPin = (t, f) => page(settings, bar(t, settings), pinPad(t, '지금 쓰는 비밀번호를 눌러 주세요', f));
-  page(() => main('led'), bar('설정'), h('section', { class: 'menu' },
+  page(() => main('led'), bar('설정'), keepBar(), h('section', { class: 'menu' },
     h('button', { id: 'chPin', onclick: () => askPin('비밀번호 바꾸기', async old => { const raw = await V.raw(old); raw.fill(0); newPin('새 비밀번호', async p => { await V.changePin(old, p); settings(); toast('비밀번호를 바꿨습니다'); }); }) }, '비밀번호 바꾸기'),
     bio ? h('button', { onclick: async () => { if (on) { await DB.del('bio'); settings(); toast('껐습니다'); } else askPin('지문·얼굴로 열기', async p => { await V.enableBio(p); settings(); toast('켰습니다'); }); } }, '지문·얼굴로 열기', h('em', {}, on ? '켜짐' : '꺼짐')) : null,
     h('button', { onclick: async () => { if (await ask('다시 연동할까요?', '컴퓨터를 바꿨거나 연동이 끊겼을 때만 합니다. 찍어 둔 사진은 남고, 대장은 새로 받아야 합니다.', [['취소', false], ['QR 찍기', true, 'pri']])) scanQR(true); } }, '컴퓨터와 다시 연동하기'),
-    h('button', { class: 'bad', id: 'wipe', onclick: async () => { const n = A.items.filter(i => i.state !== 'got' && i.pics.length).length; if (await ask('모두 지울까요?', `대장과 사진, 연동 정보를 이 휴대폰에서 모두 지웁니다.${n ? ` 컴퓨터 도착이 확인되지 않은 ${n}건도 사라집니다.` : ''} 되돌릴 수 없습니다.`, [['취소', false], ['모두 지우기', true, 'bad']])) { await V.wipe(); A.link = A.led = null; A.items = []; A.tab = 'led'; welcome(); } } }, '이 휴대폰의 자료 모두 지우기')),
-    h('p', { class: 'asof' }, '자료는 암호화되어 이 휴대폰에만 있습니다. 휴대폰을 잃어버리면 컴퓨터의 휴대폰 메뉴에서 연동을 끊어 주세요.'), tabs());
+    h('button', { class: 'bad', id: 'wipe', onclick: async () => { const n = A.items.filter(i => i.state !== 'got' && i.pics.length).length; if (await ask('모두 지울까요?', `대장과 사진, 연동 정보를 이 휴대폰에서 모두 지웁니다.${n ? ` 컴퓨터 도착이 확인되지 않은 ${n}건도 사라집니다.` : ''}${WEB ? ' 저장해 둔 보관 파일도 다시는 열 수 없습니다.' : ''} 되돌릴 수 없습니다.`, [['취소', false], ['모두 지우기', true, 'bad']])) { await V.wipe(); A.link = A.led = null; A.items = []; A.tab = 'led'; A.skip = false; welcome(); } } }, '이 휴대폰의 자료 모두 지우기')),
+    h('p', { class: 'asof' }, (WEB ? '대장과 사진은 앱을 닫으면 이 휴대폰에서 지워지고, 저장한 파일에만 암호화되어 남습니다. 오래된 보관 파일은 “파일” 앱에서 지우세요. ' : '자료는 암호화되어 이 휴대폰에만 있습니다. ') + '휴대폰을 잃어버리면 컴퓨터의 휴대폰 메뉴에서 연동을 끊어 주세요.'), tabs());
 }
 
 // ───────── 잠그기 · 시작 ─────────
